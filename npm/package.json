@@ -1,0 +1,17 @@
+{
+  "name": "auth-switch",
+  "version": "0.1.0",
+  "description": "Unified multi-provider account switcher and quota manager for Claude Code and Codex",
+  "license": "MIT",
+  "bin": {
+    "auth-switch": "bin/auth-switch.js",
+    "asw": "bin/auth-switch.js"
+  },
+  "optionalDependencies": {
+    "@auth-switch/win32-x64": "0.1.0",
+    "@auth-switch/darwin-arm64": "0.1.0",
+    "@auth-switch/darwin-x64": "0.1.0",
+    "@auth-switch/linux-x64": "0.1.0",
+    "@auth-switch/linux-arm64": "0.1.0"
+  }
+}

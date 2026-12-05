@@ -1,0 +1,38 @@
+name: Upstream Sync Watcher
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check upstream drift
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash scripts/sync-upstream.sh md > sync_report.md
+          cat sync_report.md
+          if grep -qE "Commits ahead: \*\*[1-9]" sync_report.md; then
+            echo "DRIFT=true" >> "$GITHUB_ENV"
+          else
+            echo "DRIFT=false" >> "$GITHUB_ENV"
+          fi
+      - name: Open or update upstream-sync issue
+        if: env.DRIFT == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXISTING=$(gh issue list --label upstream-sync --state open --json number --jq '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body-file sync_report.md
+          else
+            gh issue create --title "Upstream Sync: claude-swap / codex-auth drift detected" --label upstream-sync --body-file sync_report.md
+          fi

@@ -1,0 +1,28 @@
+[claude-swap]
+repo = "realiti4/claude-swap"
+branch = "main"
+release_tag = "v1.4.0"
+synced_sha = "d276cdb882bd61388ffaad88f82b5d7ef58b1c98"
+target_crate = "crates/auth-switch-claude"
+
+[claude-swap.map]
+"src/claude_swap/oauth.py" = ["crates/auth-switch-claude/src/oauth.rs", "crates/auth-switch-core/providers.toml"]
+"src/claude_swap/credentials.py" = ["crates/auth-switch-claude/src/credentials.rs"]
+"src/claude_swap/claude_locks.py" = ["crates/auth-switch-claude/src/locks.rs"]
+"src/claude_swap/autoswitch.py" = ["crates/auth-switch-core/src/autoswitch.rs"]
+"src/claude_swap/session.py" = ["crates/auth-switch-claude/src/session.rs"]
+"src/claude_swap/usage_store.py" = ["crates/auth-switch-core/src/usage_store.rs"]
+
+[codex-auth]
+repo = "loongphy/codex-auth"
+branch = "main"
+release_tag = "v0.4.1"
+synced_sha = "0eeb5140d2e5f3e22eb2b032b0c40b7b83395687"
+target_crate = "crates/auth-switch-codex"
+
+[codex-auth.map]
+"docs/api.md" = ["crates/auth-switch-codex/src/usage.rs", "crates/auth-switch-core/providers.toml"]
+"src/auth/auth.zig" = ["crates/auth-switch-codex/src/auth_json.rs"]
+"src/workflows/codex_daemon.zig" = ["crates/auth-switch-codex/src/daemon.rs"]
+"docs/schema.md" = ["crates/auth-switch-codex/src/auth_json.rs", "crates/auth-switch-codex/src/import_export.rs"]
+"docs/json-api.md" = ["crates/auth-switch-cli/src/json_output.rs"]
