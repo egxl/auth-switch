@@ -1,0 +1,1313 @@
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{generate, Shell};
+
+use auth_switch_claude::adapter::ClaudeAdapter;
+use auth_switch_claude::migrate::import_from_claude_swap;
+use auth_switch_codex::adapter::CodexAdapter;
+use auth_switch_codex::import_export::{
+    export_cpa_file, import_auth_folder, import_cpa_file, import_from_codex_auth,
+};
+use auth_switch_core::autoswitch::{
+    evaluate_provider, AccountCandidate, AutoSwitchConfig, AutoSwitchDecision, AutoSwitchState,
+    AutoSwitchStrategy,
+};
+use auth_switch_core::error::{CoreError, Result};
+use auth_switch_core::http::build_http_client;
+use auth_switch_core::provider::{
+    LoginOptions, ProviderAdapter, ProviderId, SessionOptions, SwitchOptions,
+};
+use auth_switch_core::providers_config::ProvidersConfig;
+use auth_switch_core::registry::{Registry, RegistryStore};
+use auth_switch_core::session::SessionManager;
+use auth_switch_core::usage_store::UsageStore;
+use auth_switch_core::vault::{
+    export_bundle, import_bundle, write_private_file, ExportedAccountEntry, HybridVault,
+    PortableBundlePayload, SecretVault,
+};
+
+use crate::json_output::{
+    make_account_entry, print_json, JsonErrorDoc, JsonListDoc, JsonRemoveDoc, JsonResetDoc,
+    JsonSwitchDoc, JSON_SCHEMA_VERSION,
+};
+use crate::tui::run_tui;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "auth-switch",
+    version,
+    about = "Unified multi-provider account switcher and quota manager for Claude Code & Codex"
+)]
+pub struct Cli {
+    #[arg(short = 'p', long = "provider", global = true)]
+    pub provider: Option<ProviderId>,
+
+    #[arg(long = "json", global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Open the unified interactive dashboard (default when no subcommand is given)
+    Tui,
+    /// Alias for `tui`
+    Watch,
+    /// List stored accounts and quota usage
+    List {
+        #[arg(long)]
+        active: bool,
+        #[arg(long)]
+        api: bool,
+        #[arg(long = "skip-api")]
+        skip_api: bool,
+        #[arg(long)]
+        live: bool,
+    },
+    /// Snapshot the currently active CLI login(s) into the encrypted vault
+    Add {
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// Log into a new account (or refresh an existing account's login)
+    Login {
+        selector: Option<String>,
+        #[arg(long = "device-auth")]
+        device_auth: bool,
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// Switch active account (or pass `-` for previous account)
+    Switch {
+        selector: Option<String>,
+        #[arg(long)]
+        strategy: Option<AutoSwitchStrategy>,
+        #[arg(long = "no-restart-daemon")]
+        no_restart_daemon: bool,
+    },
+    /// Remove one or more stored accounts
+    Remove {
+        selectors: Vec<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Watch usage and automatically switch accounts before hitting rate limits
+    Auto {
+        #[arg(long)]
+        threshold: Option<f64>,
+        #[arg(long = "weekly-threshold")]
+        weekly_threshold: Option<f64>,
+        #[arg(long)]
+        strategy: Option<AutoSwitchStrategy>,
+        #[arg(long)]
+        once: bool,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long = "include-api-key-accounts")]
+        include_api_key_accounts: bool,
+    },
+    /// Run a CLI session isolated to a specific account (or mapped directory)
+    Run {
+        selector: Option<String>,
+        #[arg(long = "no-share")]
+        no_share: bool,
+        #[arg(long = "no-share-history")]
+        no_share_history: bool,
+        #[arg(long = "require-session")]
+        require_session: bool,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Bind a directory to an account for `asw run`
+    Map {
+        selector: Option<String>,
+        dir: Option<PathBuf>,
+    },
+    /// Remove a directory mapping
+    Unmap { dir: Option<PathBuf> },
+    /// Set or clear an account alias
+    Alias {
+        #[command(subcommand)]
+        action: AliasCmd,
+    },
+    /// Set auto-switch priority tier for an account
+    Priority { selector: String, tier: Option<u32> },
+    /// Set per-account 5h threshold override (40..99.9)
+    Threshold { selector: String, pct: Option<f64> },
+    /// Enable an account for auto-switching
+    Enable { selector: String },
+    /// Disable an account from auto-switching
+    Disable { selector: String },
+    /// Redeem a Codex rate-limit reset credit
+    Reset {
+        selector: String,
+        #[arg(long)]
+        credit: Option<String>,
+    },
+    /// Export accounts to an encrypted .aswb bundle (or --cpa / --raw)
+    Export {
+        path: PathBuf,
+        #[arg(long)]
+        cpa: bool,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long = "i-understand-plaintext")]
+        i_understand_plaintext: bool,
+        #[arg(long = "passphrase-env")]
+        passphrase_env: Option<String>,
+    },
+    /// Import accounts from an .aswb bundle, legacy tool, folder, or --cpa
+    Import {
+        path: PathBuf,
+        #[arg(long)]
+        from: Option<LegacySource>,
+        #[arg(long)]
+        cpa: bool,
+        #[arg(long)]
+        alias: Option<String>,
+        #[arg(long = "passphrase-env")]
+        passphrase_env: Option<String>,
+    },
+    /// Manage configuration settings and providers.toml overrides
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
+    },
+    /// Clean stale backup and cache files
+    Clean,
+    /// Generate shell completion script
+    Completion { shell: CompletionShell },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum LegacySource {
+    ClaudeSwap,
+    CodexAuth,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Pwsh,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AliasCmd {
+    Set { selector: String, alias: String },
+    Clear { selector: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    Get {
+        key: String,
+    },
+    Set {
+        key: String,
+        value: String,
+    },
+    List,
+    /// Write or refresh <config_dir>/providers.toml with latest embedded defaults
+    UpdateDefs,
+}
+
+pub struct AppContext {
+    pub store: Arc<RegistryStore>,
+    pub vault: Arc<dyn SecretVault>,
+    pub usage_store: Arc<UsageStore>,
+    pub defs: Arc<ProvidersConfig>,
+    pub adapters: HashMap<ProviderId, Arc<dyn ProviderAdapter>>,
+    pub sessions: SessionManager,
+}
+
+impl AppContext {
+    pub fn init() -> Result<Self> {
+        let config_dir = RegistryStore::default_config_dir()?;
+        let store = Arc::new(RegistryStore::new(config_dir.clone()));
+        let reg = store.load()?;
+        let vault: Arc<dyn SecretVault> = Arc::new(HybridVault::open(&config_dir)?);
+        let usage_store = Arc::new(UsageStore::new(&config_dir));
+        let defs = Arc::new(ProvidersConfig::load_with_override(&config_dir)?);
+        let http = build_http_client(30)?;
+
+        let mut adapters: HashMap<ProviderId, Arc<dyn ProviderAdapter>> = HashMap::new();
+        adapters.insert(
+            ProviderId::Claude,
+            Arc::new(ClaudeAdapter::new(
+                http.clone(),
+                Arc::new(defs.claude.clone()),
+                reg.settings.usage.fable_probe,
+            )),
+        );
+        adapters.insert(
+            ProviderId::Codex,
+            Arc::new(CodexAdapter::new(http, Arc::clone(&defs))),
+        );
+
+        let sessions = SessionManager::new(&config_dir);
+
+        Ok(Self {
+            store,
+            vault,
+            usage_store,
+            defs,
+            adapters,
+            sessions,
+        })
+    }
+}
+
+pub async fn run_cli_from_env() -> i32 {
+    let raw_args: Vec<String> = std::env::args().collect();
+    // Support `codex-auth -` / `asw -` shortcut
+    if raw_args.get(1).map(String::as_str) == Some("-") {
+        let mut rewritten = vec![raw_args[0].clone(), "switch".into(), "-".into()];
+        rewritten.extend_from_slice(&raw_args[2..]);
+        let cli = Cli::parse_from(rewritten);
+        return dispatch(cli).await;
+    }
+    let cli = Cli::parse_from(raw_args);
+    dispatch(cli).await
+}
+
+async fn dispatch(cli: Cli) -> i32 {
+    let json_mode = cli.json;
+    match execute(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            if json_mode {
+                print_json(&JsonErrorDoc {
+                    schema_version: JSON_SCHEMA_VERSION,
+                    error: err.to_string(),
+                });
+            } else {
+                eprintln!("Error: {err}");
+            }
+            1
+        }
+    }
+}
+
+async fn execute(cli: Cli) -> Result<i32> {
+    let ctx = AppContext::init()?;
+    let provider_filter = cli.provider;
+
+    match cli.command {
+        None | Some(Commands::Tui) | Some(Commands::Watch) => {
+            run_tui(
+                ctx.store,
+                ctx.vault,
+                ctx.usage_store,
+                ctx.adapters,
+                provider_filter,
+            )
+            .await?;
+            Ok(0)
+        }
+        Some(Commands::List {
+            active,
+            api: _,
+            skip_api,
+            live,
+        }) => {
+            if live {
+                run_tui(
+                    ctx.store,
+                    ctx.vault,
+                    ctx.usage_store,
+                    ctx.adapters,
+                    provider_filter,
+                )
+                .await?;
+                return Ok(0);
+            }
+            cmd_list(&ctx, provider_filter, active, skip_api, cli.json).await
+        }
+        Some(Commands::Add { alias }) => cmd_add(&ctx, provider_filter, alias).await,
+        Some(Commands::Login {
+            selector,
+            device_auth,
+            alias,
+        }) => cmd_login(&ctx, provider_filter, selector, device_auth, alias).await,
+        Some(Commands::Switch {
+            selector,
+            strategy,
+            no_restart_daemon,
+        }) => {
+            cmd_switch(
+                &ctx,
+                provider_filter,
+                selector,
+                strategy,
+                no_restart_daemon,
+                cli.json,
+            )
+            .await
+        }
+        Some(Commands::Remove { selectors, all }) => {
+            cmd_remove(&ctx, provider_filter, selectors, all, cli.json)
+        }
+        Some(Commands::Auto {
+            threshold,
+            weekly_threshold,
+            strategy,
+            once,
+            dry_run,
+            model,
+            include_api_key_accounts,
+        }) => {
+            cmd_auto(
+                &ctx,
+                provider_filter,
+                threshold,
+                weekly_threshold,
+                strategy,
+                once,
+                dry_run,
+                model,
+                include_api_key_accounts,
+                cli.json,
+            )
+            .await
+        }
+        Some(Commands::Run {
+            selector,
+            no_share,
+            no_share_history,
+            require_session,
+            args,
+        }) => {
+            cmd_run(
+                &ctx,
+                provider_filter,
+                selector,
+                no_share,
+                no_share_history,
+                require_session,
+                args,
+            )
+            .await
+        }
+        Some(Commands::Map { selector, dir }) => cmd_map(&ctx, provider_filter, selector, dir),
+        Some(Commands::Unmap { dir }) => cmd_unmap(&ctx, dir),
+        Some(Commands::Alias { action }) => cmd_alias(&ctx, provider_filter, action),
+        Some(Commands::Priority { selector, tier }) => {
+            cmd_priority(&ctx, provider_filter, &selector, tier)
+        }
+        Some(Commands::Threshold { selector, pct }) => {
+            cmd_threshold(&ctx, provider_filter, &selector, pct)
+        }
+        Some(Commands::Enable { selector }) => {
+            cmd_set_disabled(&ctx, provider_filter, &selector, false)
+        }
+        Some(Commands::Disable { selector }) => {
+            cmd_set_disabled(&ctx, provider_filter, &selector, true)
+        }
+        Some(Commands::Reset { selector, credit }) => {
+            cmd_reset(
+                &ctx,
+                provider_filter,
+                &selector,
+                credit.as_deref(),
+                cli.json,
+            )
+            .await
+        }
+        Some(Commands::Export {
+            path,
+            cpa,
+            raw,
+            i_understand_plaintext,
+            passphrase_env,
+        }) => cmd_export(
+            &ctx,
+            provider_filter,
+            &path,
+            cpa,
+            raw,
+            i_understand_plaintext,
+            passphrase_env.as_deref(),
+        ),
+        Some(Commands::Import {
+            path,
+            from,
+            cpa,
+            alias,
+            passphrase_env,
+        }) => cmd_import(&ctx, &path, from, cpa, alias, passphrase_env.as_deref()),
+        Some(Commands::Config { action }) => cmd_config(&ctx, action),
+        Some(Commands::Clean) => cmd_clean(&ctx),
+        Some(Commands::Completion { shell }) => {
+            let mut cmd = Cli::command();
+            let s = match shell {
+                CompletionShell::Bash => Shell::Bash,
+                CompletionShell::Zsh => Shell::Zsh,
+                CompletionShell::Fish => Shell::Fish,
+                CompletionShell::Pwsh => Shell::PowerShell,
+            };
+            generate(s, &mut cmd, "asw", &mut io::stdout());
+            Ok(0)
+        }
+    }
+}
+
+async fn cmd_list(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    active_only: bool,
+    skip_api: bool,
+    json_mode: bool,
+) -> Result<i32> {
+    let reg = ctx.store.load()?;
+    let now = Utc::now().timestamp();
+    let mut entries = Vec::new();
+    let mut idx = 0usize;
+
+    for acc in reg.accounts_for(provider_filter) {
+        let is_active = reg
+            .active
+            .get(&acc.provider)
+            .is_some_and(|id| id == &acc.id);
+        if active_only && !is_active {
+            continue;
+        }
+        idx += 1;
+
+        let mut snap = ctx.usage_store.get(&acc.id)?;
+        if ctx.usage_store.reserve(&acc.id, false, now)? {
+            if let Ok(Some(sec)) = ctx.vault.get_secret(&acc.id) {
+                if let Some(adapter) = ctx.adapters.get(&acc.provider) {
+                    if let Ok(fresh) = adapter.fetch_usage(acc, &sec, skip_api).await {
+                        let _ = ctx.usage_store.record(&acc.id, fresh.clone(), now);
+                        snap = Some(fresh);
+                    }
+                }
+            }
+        }
+        entries.push(make_account_entry(idx, acc, is_active, snap));
+    }
+
+    if json_mode {
+        print_json(&JsonListDoc {
+            schema_version: JSON_SCHEMA_VERSION,
+            accounts: entries,
+        });
+        return Ok(0);
+    }
+
+    if entries.is_empty() {
+        println!("No accounts registered. Run `asw add` or `asw login -p claude|codex`.");
+        return Ok(0);
+    }
+
+    println!(
+        "{:<3} {:<3} {:<12} {:<28} {:<12} {:<10} {:<10} Credits",
+        "#", "Act", "Provider", "Account", "Plan", "5h Used", "7d Used"
+    );
+    println!("{}", "-".repeat(92));
+    for e in entries {
+        let act = if e.active { "*" } else { "" };
+        let label = match (&e.alias, &e.email) {
+            (Some(a), Some(em)) => format!("{a} ({em})"),
+            (Some(a), None) => a.clone(),
+            (None, Some(em)) => em.clone(),
+            (None, None) => e.id.clone(),
+        };
+        let u5 = e
+            .usage
+            .as_ref()
+            .and_then(|u| u.primary.as_ref())
+            .map(|w| format!("{:.0}%", w.used_percent))
+            .unwrap_or_else(|| "-".into());
+        let u7 = e
+            .usage
+            .as_ref()
+            .and_then(|u| u.secondary.as_ref())
+            .map(|w| format!("{:.0}%", w.used_percent))
+            .unwrap_or_else(|| "-".into());
+        let cr = e
+            .usage
+            .as_ref()
+            .and_then(|u| u.reset_credits_count)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "-".into());
+
+        println!(
+            "{:<3} {:<3} {:<12} {:<28} {:<12} {:<10} {:<10} {}",
+            e.number,
+            act,
+            e.provider.display_name(),
+            truncate(&label, 27),
+            e.plan.as_deref().unwrap_or("-"),
+            u5,
+            u7,
+            cr
+        );
+    }
+    Ok(0)
+}
+
+async fn cmd_add(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    alias: Option<String>,
+) -> Result<i32> {
+    let targets: Vec<ProviderId> = match provider_filter {
+        Some(p) => vec![p],
+        None => ProviderId::all().to_vec(),
+    };
+    let mut added = 0usize;
+    for pid in targets {
+        let Some(adapter) = ctx.adapters.get(&pid) else {
+            continue;
+        };
+        if let Some(mut cap) = adapter.capture_active().await? {
+            if let Some(ref al) = alias {
+                cap.summary.alias = Some(al.clone());
+            }
+            let id = cap.summary.id.clone();
+            ctx.vault.set_secret(&id, &cap.secret)?;
+            ctx.store.update(|reg| {
+                reg.upsert_account(cap.summary);
+                reg.set_active(pid, id.clone());
+                Ok(())
+            })?;
+            println!("Added {} account: {id}", pid.display_name());
+            added += 1;
+        }
+    }
+    if added == 0 {
+        println!("No active Claude Code or Codex logins found to add.");
+    }
+    Ok(0)
+}
+
+async fn cmd_login(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selector: Option<String>,
+    device_auth: bool,
+    alias: Option<String>,
+) -> Result<i32> {
+    let pid = if let Some(p) = provider_filter {
+        p
+    } else if let Some(ref sel) = selector {
+        let reg = ctx.store.load()?;
+        reg.resolve_selector(sel, None)?.provider
+    } else {
+        return Err(CoreError::InvalidArgument(
+            "specify `-p claude` or `-p codex` for login".into(),
+        ));
+    };
+
+    let adapter = ctx
+        .adapters
+        .get(&pid)
+        .ok_or_else(|| CoreError::Unsupported(pid.to_string()))?;
+
+    let cap = adapter.login(&LoginOptions { device_auth, alias }).await?;
+    let id = cap.summary.id.clone();
+    ctx.vault.set_secret(&id, &cap.secret)?;
+    ctx.store.update(|reg| {
+        reg.upsert_account(cap.summary);
+        Ok(())
+    })?;
+    println!("Logged in and saved {} account: {id}", pid.display_name());
+    Ok(0)
+}
+
+async fn cmd_switch(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selector: Option<String>,
+    strategy: Option<AutoSwitchStrategy>,
+    no_restart_daemon: bool,
+    json_mode: bool,
+) -> Result<i32> {
+    let reg = ctx.store.load()?;
+    let target = if selector.as_deref() == Some("-") {
+        let pid = provider_filter.ok_or_else(|| {
+            CoreError::InvalidArgument("specify `-p claude|codex` with `switch -`".into())
+        })?;
+        let prev_id = reg
+            .previous_active
+            .get(&pid)
+            .ok_or_else(|| CoreError::AccountNotFound("no previous active account".into()))?;
+        reg.resolve_selector(prev_id, Some(pid))?.clone()
+    } else if let Some(sel) = selector {
+        reg.resolve_selector(&sel, provider_filter)?.clone()
+    } else if let Some(strat) = strategy {
+        let pid = provider_filter.unwrap_or(ProviderId::Claude);
+        let usage_map = ctx.usage_store.load_all()?;
+        let accounts = reg.accounts_for(Some(pid));
+        let cands: Vec<AccountCandidate<'_>> = accounts
+            .iter()
+            .map(|a| AccountCandidate {
+                summary: a,
+                usage: usage_map.get(&a.id).map(|u| &u.snapshot),
+            })
+            .collect();
+        let cfg = AutoSwitchConfig {
+            strategy: strat,
+            threshold_pct: reg.settings.autoswitch.threshold_pct,
+            weekly_threshold_pct: reg.settings.autoswitch.weekly_threshold_pct,
+            hysteresis_pct: reg.settings.autoswitch.hysteresis_pct,
+            cooldown_secs: 0,
+            include_api_key_accounts: false,
+            scoped_model: None,
+        };
+        match evaluate_provider(
+            pid,
+            reg.active.get(&pid).map(String::as_str),
+            &cands,
+            &cfg,
+            &AutoSwitchState::default(),
+            Utc::now().timestamp(),
+        ) {
+            AutoSwitchDecision::Switch { to_id, .. } => {
+                reg.resolve_selector(&to_id, Some(pid))?.clone()
+            }
+            _ => {
+                return Err(CoreError::AccountNotFound(
+                    "no better account found for strategy".into(),
+                ))
+            }
+        }
+    } else {
+        return Err(CoreError::InvalidArgument(
+            "provide an account selector, `-`, or `--strategy`".into(),
+        ));
+    };
+
+    let secret = ctx
+        .vault
+        .get_secret(&target.id)?
+        .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", target.id)))?;
+    let adapter = ctx
+        .adapters
+        .get(&target.provider)
+        .ok_or_else(|| CoreError::Unsupported(target.provider.to_string()))?;
+
+    let effect = adapter
+        .apply_active(&target, &secret, &SwitchOptions { no_restart_daemon })
+        .await?;
+
+    ctx.store.update(|r| {
+        r.set_active(target.provider, target.id.clone());
+        Ok(())
+    })?;
+
+    if json_mode {
+        print_json(&JsonSwitchDoc {
+            schema_version: JSON_SCHEMA_VERSION,
+            provider: target.provider,
+            account_id: target.id,
+            email: target.email,
+            alias: target.alias,
+            daemon_restarted: effect.daemon_restarted,
+            daemon_reloaded: effect.daemon_reloaded,
+        });
+    } else {
+        println!(
+            "Switched {} to {}",
+            target.provider.display_name(),
+            target
+                .alias
+                .as_deref()
+                .or(target.email.as_deref())
+                .unwrap_or(&target.id)
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_remove(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selectors: Vec<String>,
+    all: bool,
+    json_mode: bool,
+) -> Result<i32> {
+    let reg = ctx.store.load()?;
+    let to_remove: Vec<String> = if all {
+        reg.accounts_for(provider_filter)
+            .into_iter()
+            .map(|a| a.id.clone())
+            .collect()
+    } else {
+        let mut ids = Vec::new();
+        for s in selectors {
+            ids.push(reg.resolve_selector(&s, provider_filter)?.id.clone());
+        }
+        ids
+    };
+
+    for id in &to_remove {
+        let _ = ctx.vault.delete_secret(id);
+        let sess_dir = ctx.sessions.session_dir_for(id);
+        if sess_dir.exists() {
+            let _ = std::fs::remove_dir_all(&sess_dir);
+        }
+    }
+
+    ctx.store.update(|r| {
+        r.accounts.retain(|a| !to_remove.contains(&a.id));
+        r.active.retain(|_, id| !to_remove.contains(id));
+        r.previous_active.retain(|_, id| !to_remove.contains(id));
+        r.directory_mappings.retain(|_, id| !to_remove.contains(id));
+        Ok(())
+    })?;
+
+    if json_mode {
+        print_json(&JsonRemoveDoc {
+            schema_version: JSON_SCHEMA_VERSION,
+            removed_ids: to_remove,
+        });
+    } else {
+        println!("Removed {} account(s).", to_remove.len());
+    }
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_auto(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    threshold: Option<f64>,
+    weekly_threshold: Option<f64>,
+    strategy: Option<AutoSwitchStrategy>,
+    once: bool,
+    dry_run: bool,
+    model: Option<String>,
+    include_api_key_accounts: bool,
+    json_mode: bool,
+) -> Result<i32> {
+    let providers: Vec<ProviderId> = match provider_filter {
+        Some(p) => vec![p],
+        None => ProviderId::all().to_vec(),
+    };
+    let mut state = AutoSwitchState::default();
+
+    loop {
+        let reg = ctx.store.load()?;
+        let now = Utc::now().timestamp();
+        let cfg = AutoSwitchConfig {
+            strategy: strategy.unwrap_or_else(|| {
+                reg.settings
+                    .autoswitch
+                    .strategy
+                    .parse()
+                    .unwrap_or(AutoSwitchStrategy::Best)
+            }),
+            threshold_pct: threshold.unwrap_or(reg.settings.autoswitch.threshold_pct),
+            weekly_threshold_pct: weekly_threshold
+                .unwrap_or(reg.settings.autoswitch.weekly_threshold_pct),
+            hysteresis_pct: reg.settings.autoswitch.hysteresis_pct,
+            cooldown_secs: reg.settings.autoswitch.cooldown_secs,
+            include_api_key_accounts,
+            scoped_model: model.clone(),
+        };
+
+        let mut exit_code = 2;
+        for &pid in &providers {
+            let accounts = reg.accounts_for(Some(pid));
+            if accounts.is_empty() {
+                continue;
+            }
+            for acc in &accounts {
+                if ctx.usage_store.reserve(&acc.id, false, now)? {
+                    if let Ok(Some(sec)) = ctx.vault.get_secret(&acc.id) {
+                        if let Some(adapter) = ctx.adapters.get(&pid) {
+                            if let Ok(snap) = adapter.fetch_usage(acc, &sec, false).await {
+                                let _ = ctx.usage_store.record(&acc.id, snap, now);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let usage_map = ctx.usage_store.load_all()?;
+            let cands: Vec<AccountCandidate<'_>> = accounts
+                .iter()
+                .map(|a| AccountCandidate {
+                    summary: a,
+                    usage: usage_map.get(&a.id).map(|u| &u.snapshot),
+                })
+                .collect();
+
+            let decision = evaluate_provider(
+                pid,
+                reg.active.get(&pid).map(String::as_str),
+                &cands,
+                &cfg,
+                &state,
+                now,
+            );
+
+            if let AutoSwitchDecision::Switch { ref to_id, .. } = decision {
+                exit_code = 0;
+                if !dry_run {
+                    if let (Some(sec), Some(adapter)) =
+                        (ctx.vault.get_secret(to_id)?, ctx.adapters.get(&pid))
+                    {
+                        let target = reg.resolve_selector(to_id, Some(pid))?;
+                        adapter
+                            .apply_active(target, &sec, &SwitchOptions::default())
+                            .await?;
+                        ctx.store.update(|r| {
+                            r.set_active(pid, to_id.clone());
+                            Ok(())
+                        })?;
+                        state.last_switch_at.insert(pid, now);
+                    }
+                }
+            } else if matches!(decision, AutoSwitchDecision::Blocked { .. }) && exit_code != 0 {
+                exit_code = 3;
+            }
+
+            if json_mode {
+                print_json(&decision);
+            } else {
+                eprintln!("[auto:{pid}] {decision:?}");
+            }
+        }
+
+        if once {
+            return Ok(exit_code);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(
+            reg.settings.autoswitch.poll_interval_secs.max(10),
+        ))
+        .await;
+    }
+}
+
+async fn cmd_run(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selector: Option<String>,
+    no_share: bool,
+    no_share_history: bool,
+    require_session: bool,
+    args: Vec<String>,
+) -> Result<i32> {
+    let reg = ctx.store.load()?;
+    let cwd = std::env::current_dir()?;
+
+    let target_id = if let Some(sel) = selector {
+        reg.resolve_selector(&sel, provider_filter)?.id.clone()
+    } else if let Some(mapped) = SessionManager::resolve_mapped_account(&reg, &cwd) {
+        mapped
+    } else if require_session {
+        return Err(CoreError::AccountNotFound(
+            "no directory mapping found and --require-session was specified".into(),
+        ));
+    } else {
+        let pid = provider_filter.unwrap_or(ProviderId::Claude);
+        let bin = match pid {
+            ProviderId::Claude => "claude",
+            ProviderId::Codex => "codex",
+        };
+        let status = std::process::Command::new(bin).args(&args).status()?;
+        return Ok(status.code().unwrap_or(1));
+    };
+
+    let acc = reg.resolve_selector(&target_id, None)?;
+    let secret = ctx
+        .vault
+        .get_secret(&acc.id)?
+        .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", acc.id)))?;
+    let adapter = ctx
+        .adapters
+        .get(&acc.provider)
+        .ok_or_else(|| CoreError::Unsupported(acc.provider.to_string()))?;
+
+    let session_dir = ctx.sessions.session_dir_for(&acc.id);
+    let opts = SessionOptions {
+        share_config: !no_share && reg.settings.run.share_config,
+        share_history: !no_share_history && reg.settings.run.share_history,
+    };
+    let prepared = adapter
+        .prepare_session(acc, &secret, &session_dir, &opts)
+        .await?;
+    SessionManager::spawn_prepared(&prepared, &args)
+}
+
+fn cmd_map(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selector: Option<String>,
+    dir: Option<PathBuf>,
+) -> Result<i32> {
+    let reg = ctx.store.load()?;
+    let Some(sel) = selector else {
+        if reg.directory_mappings.is_empty() {
+            println!("No directory mappings.");
+        } else {
+            for (d, id) in &reg.directory_mappings {
+                println!("{d} -> {id}");
+            }
+        }
+        return Ok(0);
+    };
+    let acc = reg.resolve_selector(&sel, provider_filter)?.clone();
+    let target_dir = dir.unwrap_or(std::env::current_dir()?);
+    let key = SessionManager::normalize_dir_key(&target_dir);
+    ctx.store.update(|r| {
+        r.directory_mappings.insert(key.clone(), acc.id.clone());
+        Ok(())
+    })?;
+    println!("Mapped {key} -> {}", acc.id);
+    Ok(0)
+}
+
+fn cmd_unmap(ctx: &AppContext, dir: Option<PathBuf>) -> Result<i32> {
+    let target_dir = dir.unwrap_or(std::env::current_dir()?);
+    let key = SessionManager::normalize_dir_key(&target_dir);
+    ctx.store.update(|r| {
+        r.directory_mappings.remove(&key);
+        Ok(())
+    })?;
+    println!("Unmapped {key}");
+    Ok(0)
+}
+
+fn cmd_alias(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    action: AliasCmd,
+) -> Result<i32> {
+    ctx.store.update(|reg| match &action {
+        AliasCmd::Set { selector, alias } => {
+            let id = reg.resolve_selector(selector, provider_filter)?.id.clone();
+            if let Some(a) = reg.accounts.iter_mut().find(|a| a.id == id) {
+                a.alias = Some(alias.clone());
+            }
+            println!("Set alias '{alias}' for {id}");
+            Ok(())
+        }
+        AliasCmd::Clear { selector } => {
+            let id = reg.resolve_selector(selector, provider_filter)?.id.clone();
+            if let Some(a) = reg.accounts.iter_mut().find(|a| a.id == id) {
+                a.alias = None;
+            }
+            println!("Cleared alias for {id}");
+            Ok(())
+        }
+    })?;
+    Ok(0)
+}
+
+fn cmd_priority(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selector: &str,
+    tier: Option<u32>,
+) -> Result<i32> {
+    ctx.store.update(|reg| {
+        let id = reg.resolve_selector(selector, provider_filter)?.id.clone();
+        if let Some(a) = reg.accounts.iter_mut().find(|a| a.id == id) {
+            a.priority = tier;
+        }
+        Ok(())
+    })?;
+    Ok(0)
+}
+
+fn cmd_threshold(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selector: &str,
+    pct: Option<f64>,
+) -> Result<i32> {
+    if let Some(v) = pct {
+        if !(40.0..=99.9).contains(&v) {
+            return Err(CoreError::InvalidArgument(
+                "threshold must be between 40.0 and 99.9".into(),
+            ));
+        }
+    }
+    ctx.store.update(|reg| {
+        let id = reg.resolve_selector(selector, provider_filter)?.id.clone();
+        if let Some(a) = reg.accounts.iter_mut().find(|a| a.id == id) {
+            a.threshold_override = pct;
+        }
+        Ok(())
+    })?;
+    Ok(0)
+}
+
+fn cmd_set_disabled(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selector: &str,
+    disabled: bool,
+) -> Result<i32> {
+    ctx.store.update(|reg| {
+        let id = reg.resolve_selector(selector, provider_filter)?.id.clone();
+        if let Some(a) = reg.accounts.iter_mut().find(|a| a.id == id) {
+            a.disabled = disabled;
+        }
+        Ok(())
+    })?;
+    Ok(0)
+}
+
+async fn cmd_reset(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selector: &str,
+    credit_id: Option<&str>,
+    json_mode: bool,
+) -> Result<i32> {
+    let reg = ctx.store.load()?;
+    let acc = reg.resolve_selector(selector, provider_filter)?.clone();
+    let secret = ctx
+        .vault
+        .get_secret(&acc.id)?
+        .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", acc.id)))?;
+    let adapter = ctx
+        .adapters
+        .get(&acc.provider)
+        .ok_or_else(|| CoreError::Unsupported(acc.provider.to_string()))?;
+
+    let res = adapter
+        .redeem_reset_credit(&acc, &secret, credit_id)
+        .await?;
+    if json_mode {
+        print_json(&JsonResetDoc {
+            schema_version: JSON_SCHEMA_VERSION,
+            account_id: acc.id,
+            result: res,
+        });
+    } else {
+        println!("{} ({})", res.message, res.credit_id);
+    }
+    Ok(0)
+}
+
+fn cmd_export(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    path: &PathBuf,
+    cpa: bool,
+    raw: bool,
+    i_understand_plaintext: bool,
+    passphrase_env: Option<&str>,
+) -> Result<i32> {
+    let reg = ctx.store.load()?;
+    let accounts = reg.accounts_for(provider_filter);
+
+    if cpa {
+        std::fs::create_dir_all(path)?;
+        let mut count = 0usize;
+        for acc in accounts {
+            if acc.provider != ProviderId::Codex {
+                continue;
+            }
+            if let Some(sec) = ctx.vault.get_secret(&acc.id)? {
+                let name = acc
+                    .alias
+                    .as_deref()
+                    .or(acc.email.as_deref())
+                    .unwrap_or(&acc.id)
+                    .replace([':', '/', '\\'], "_");
+                export_cpa_file(&path.join(format!("{name}.json")), &sec.payload)?;
+                count += 1;
+            }
+        }
+        println!("Exported {count} Codex CPA file(s) to {}", path.display());
+        return Ok(0);
+    }
+
+    let mut entries = Vec::new();
+    for acc in accounts {
+        if let Some(sec) = ctx.vault.get_secret(&acc.id)? {
+            entries.push(ExportedAccountEntry {
+                summary: acc.clone(),
+                secret: sec,
+            });
+        }
+    }
+    let payload = PortableBundlePayload {
+        exported_at: Utc::now().timestamp(),
+        accounts: entries,
+    };
+
+    if raw {
+        if !i_understand_plaintext {
+            return Err(CoreError::InvalidArgument(
+                "raw plaintext export requires --i-understand-plaintext".into(),
+            ));
+        }
+        let json = serde_json::to_string_pretty(&payload)?;
+        write_private_file(path, json.as_bytes())?;
+        println!("Exported plaintext JSON to {}", path.display());
+        return Ok(0);
+    }
+
+    let pass = resolve_passphrase(passphrase_env, true)?;
+    export_bundle(path, &payload, &pass)?;
+    println!(
+        "Exported {} account(s) into encrypted bundle {}",
+        payload.accounts.len(),
+        path.display()
+    );
+    Ok(0)
+}
+
+fn cmd_import(
+    ctx: &AppContext,
+    path: &Path,
+    from: Option<LegacySource>,
+    cpa: bool,
+    alias: Option<String>,
+    passphrase_env: Option<&str>,
+) -> Result<i32> {
+    if let Some(src) = from {
+        let caps = match src {
+            LegacySource::ClaudeSwap => import_from_claude_swap(path)?,
+            LegacySource::CodexAuth => import_from_codex_auth(path, &ctx.defs)?,
+        };
+        let n = caps.len();
+        for cap in caps {
+            ctx.vault.set_secret(&cap.summary.id, &cap.secret)?;
+            ctx.store.update(|r| {
+                r.upsert_account(cap.summary);
+                Ok(())
+            })?;
+        }
+        println!("Migrated {n} account(s).");
+        return Ok(0);
+    }
+
+    if cpa {
+        let mut cap = import_cpa_file(path, &ctx.defs)?;
+        if let Some(al) = alias {
+            cap.summary.alias = Some(al);
+        }
+        let id = cap.summary.id.clone();
+        ctx.vault.set_secret(&id, &cap.secret)?;
+        ctx.store.update(|r| {
+            r.upsert_account(cap.summary);
+            Ok(())
+        })?;
+        println!("Imported CPA account: {id}");
+        return Ok(0);
+    }
+
+    if path.is_dir() || path.extension().and_then(|e| e.to_str()) == Some("json") {
+        let caps = import_auth_folder(path, &ctx.defs)?;
+        let n = caps.len();
+        for mut cap in caps {
+            if n == 1 {
+                if let Some(ref al) = alias {
+                    cap.summary.alias = Some(al.clone());
+                }
+            }
+            ctx.vault.set_secret(&cap.summary.id, &cap.secret)?;
+            ctx.store.update(|r| {
+                r.upsert_account(cap.summary);
+                Ok(())
+            })?;
+        }
+        println!("Imported {n} Codex auth file(s).");
+        return Ok(0);
+    }
+
+    let pass = resolve_passphrase(passphrase_env, false)?;
+    let bundle = import_bundle(path, &pass)?;
+    let n = bundle.accounts.len();
+    for entry in bundle.accounts {
+        ctx.vault.set_secret(&entry.summary.id, &entry.secret)?;
+        ctx.store.update(|r| {
+            r.upsert_account(entry.summary);
+            Ok(())
+        })?;
+    }
+    println!("Imported {n} account(s) from encrypted bundle.");
+    Ok(0)
+}
+
+fn cmd_config(ctx: &AppContext, action: ConfigCmd) -> Result<i32> {
+    match action {
+        ConfigCmd::Get { key } => {
+            let reg = ctx.store.load()?;
+            match reg.get_setting(&key) {
+                Some(v) => println!("{v}"),
+                None => return Err(CoreError::InvalidArgument(format!("unknown key '{key}'"))),
+            }
+        }
+        ConfigCmd::Set { key, value } => {
+            ctx.store.update(|r| r.set_setting(&key, &value))?;
+            println!("Updated {key} = {value}");
+        }
+        ConfigCmd::List => {
+            let reg: Registry = ctx.store.load()?;
+            println!("{}", serde_json::to_string_pretty(&reg.settings)?);
+        }
+        ConfigCmd::UpdateDefs => {
+            let dst = ctx.store.config_dir().join("providers.toml");
+            let content = include_str!("../../auth-switch-core/providers.toml");
+            write_private_file(&dst, content.as_bytes())?;
+            println!("Wrote latest providers.toml to {}", dst.display());
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_clean(ctx: &AppContext) -> Result<i32> {
+    let dir = ctx.store.config_dir();
+    let mut removed = 0usize;
+    for file in ["registry.json.bak", "cache/usage.json"] {
+        let p = dir.join(file);
+        if p.exists() && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    println!("Cleaned {removed} cached/backup file(s).");
+    Ok(0)
+}
+
+fn resolve_passphrase(env_name: Option<&str>, confirm: bool) -> Result<String> {
+    if let Some(var) = env_name {
+        return std::env::var(var).map_err(|_| {
+            CoreError::InvalidArgument(format!("environment variable '{var}' is not set"))
+        });
+    }
+    eprint!("Passphrase: ");
+    io::stderr().flush()?;
+    let pass = rpassword::read_password()?;
+    if confirm {
+        eprint!("Confirm passphrase: ");
+        io::stderr().flush()?;
+        let pass2 = rpassword::read_password()?;
+        if pass != pass2 {
+            return Err(CoreError::InvalidArgument(
+                "passphrases do not match".into(),
+            ));
+        }
+    }
+    Ok(pass)
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}

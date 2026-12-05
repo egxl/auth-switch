@@ -1,0 +1,446 @@
+use std::collections::HashMap;
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Tabs};
+use ratatui::{Frame, Terminal};
+
+use auth_switch_core::error::Result;
+use auth_switch_core::provider::{
+    AccountSummary, ProviderAdapter, ProviderId, SwitchOptions, UsageSnapshot,
+};
+use auth_switch_core::registry::RegistryStore;
+use auth_switch_core::usage_store::UsageStore;
+use auth_switch_core::vault::SecretVault;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabFilter {
+    All,
+    Claude,
+    Codex,
+}
+
+impl TabFilter {
+    fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Claude => 1,
+            Self::Codex => 2,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::Claude,
+            Self::Claude => Self::Codex,
+            Self::Codex => Self::All,
+        }
+    }
+
+    fn provider(self) -> Option<ProviderId> {
+        match self {
+            Self::All => None,
+            Self::Claude => Some(ProviderId::Claude),
+            Self::Codex => Some(ProviderId::Codex),
+        }
+    }
+}
+
+struct TuiState {
+    tab: TabFilter,
+    table_state: TableState,
+    accounts: Vec<AccountSummary>,
+    active_ids: HashMap<ProviderId, String>,
+    usage_map: HashMap<String, UsageSnapshot>,
+    autoswitch_on: bool,
+    strategy: String,
+    threshold: f64,
+    status_msg: String,
+}
+
+impl TuiState {
+    fn visible_accounts(&self) -> Vec<&AccountSummary> {
+        self.accounts
+            .iter()
+            .filter(|a| self.tab.provider().is_none_or(|p| a.provider == p))
+            .collect()
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let len = self.visible_accounts().len();
+        if len == 0 {
+            self.table_state.select(None);
+            return;
+        }
+        let cur = self.table_state.selected().unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.table_state.select(Some(next));
+    }
+
+    fn selected_account(&self) -> Option<AccountSummary> {
+        let visible = self.visible_accounts();
+        self.table_state
+            .selected()
+            .and_then(|i| visible.get(i))
+            .map(|a| (*a).clone())
+    }
+}
+
+pub async fn run_tui(
+    store: Arc<RegistryStore>,
+    vault: Arc<dyn SecretVault>,
+    usage_store: Arc<UsageStore>,
+    adapters: HashMap<ProviderId, Arc<dyn ProviderAdapter>>,
+    initial_provider: Option<ProviderId>,
+) -> Result<()> {
+    let reg = store.load()?;
+    let usage_entries = usage_store.load_all().unwrap_or_default();
+    let usage_map: HashMap<String, UsageSnapshot> = usage_entries
+        .into_iter()
+        .map(|(k, v)| (k, v.snapshot))
+        .collect();
+
+    let tab = match initial_provider {
+        Some(ProviderId::Claude) => TabFilter::Claude,
+        Some(ProviderId::Codex) => TabFilter::Codex,
+        None => TabFilter::All,
+    };
+
+    let mut state = TuiState {
+        tab,
+        table_state: TableState::default(),
+        accounts: reg.accounts,
+        active_ids: reg.active,
+        usage_map,
+        autoswitch_on: false,
+        strategy: reg.settings.autoswitch.strategy,
+        threshold: reg.settings.autoswitch.threshold_pct,
+        status_msg: "Ready. Press [r] to refresh usage, [Enter] to switch, [q] to quit.".into(),
+    };
+    if !state.visible_accounts().is_empty() {
+        state.table_state.select(Some(0));
+    }
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let refresh_interval = Duration::from_secs(reg.settings.live.interval_seconds.max(5));
+    let mut last_tick = Instant::now();
+
+    let res = loop {
+        terminal.draw(|f| render_ui(f, &mut state))?;
+
+        if event::poll(Duration::from_millis(120))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
+                    KeyCode::Char('1') => {
+                        state.tab = TabFilter::All;
+                        state.table_state.select(Some(0));
+                    }
+                    KeyCode::Char('2') => {
+                        state.tab = TabFilter::Claude;
+                        state.table_state.select(Some(0));
+                    }
+                    KeyCode::Char('3') => {
+                        state.tab = TabFilter::Codex;
+                        state.table_state.select(Some(0));
+                    }
+                    KeyCode::Tab => {
+                        state.tab = state.tab.next();
+                        state.table_state.select(Some(0));
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => state.move_selection(1),
+                    KeyCode::Up | KeyCode::Char('k') => state.move_selection(-1),
+                    KeyCode::Char('a') => {
+                        state.autoswitch_on = !state.autoswitch_on;
+                        state.status_msg = format!(
+                            "Auto-switch {}",
+                            if state.autoswitch_on {
+                                "ENABLED"
+                            } else {
+                                "PAUSED"
+                            }
+                        );
+                    }
+                    KeyCode::Enter => {
+                        if let Some(acc) = state.selected_account() {
+                            match vault.get_secret(&acc.id) {
+                                Ok(Some(sec)) => {
+                                    if let Some(adapter) = adapters.get(&acc.provider) {
+                                        match adapter
+                                            .apply_active(&acc, &sec, &SwitchOptions::default())
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                let _ = store.update(|r| {
+                                                    r.set_active(acc.provider, acc.id.clone());
+                                                    Ok(())
+                                                });
+                                                state
+                                                    .active_ids
+                                                    .insert(acc.provider, acc.id.clone());
+                                                state.status_msg = format!(
+                                                    "Switched {} to {}",
+                                                    acc.provider.display_name(),
+                                                    acc.alias
+                                                        .as_deref()
+                                                        .or(acc.email.as_deref())
+                                                        .unwrap_or(&acc.id)
+                                                );
+                                            }
+                                            Err(e) => {
+                                                state.status_msg = format!("Switch failed: {e}");
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    state.status_msg = format!("Missing secret for {}", acc.id);
+                                }
+                                Err(e) => {
+                                    state.status_msg = format!("Vault error: {e}");
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('r') => {
+                        refresh_all(&mut state, &vault, &usage_store, &adapters, true).await;
+                        last_tick = Instant::now();
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some(acc) = state.selected_account() {
+                            if let Some(adapter) = adapters.get(&acc.provider) {
+                                if adapter.supports_reset_credits() {
+                                    if let Ok(Some(sec)) = vault.get_secret(&acc.id) {
+                                        match adapter.redeem_reset_credit(&acc, &sec, None).await {
+                                            Ok(r) => state.status_msg = r.message,
+                                            Err(e) => {
+                                                state.status_msg = format!("Reset failed: {e}")
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    state.status_msg =
+                                        "Reset credits only supported for Codex".into();
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if last_tick.elapsed() >= refresh_interval {
+            refresh_all(&mut state, &vault, &usage_store, &adapters, false).await;
+            last_tick = Instant::now();
+        }
+    };
+
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+    res
+}
+
+async fn refresh_all(
+    state: &mut TuiState,
+    vault: &Arc<dyn SecretVault>,
+    usage_store: &Arc<UsageStore>,
+    adapters: &HashMap<ProviderId, Arc<dyn ProviderAdapter>>,
+    force: bool,
+) {
+    let now = Utc::now().timestamp();
+    let mut updated = 0usize;
+    for acc in &state.accounts {
+        let Ok(true) = usage_store.reserve(&acc.id, force, now) else {
+            continue;
+        };
+        let Ok(Some(sec)) = vault.get_secret(&acc.id) else {
+            continue;
+        };
+        let Some(adapter) = adapters.get(&acc.provider) else {
+            continue;
+        };
+        if let Ok(snap) = adapter.fetch_usage(acc, &sec, false).await {
+            let _ = usage_store.record(&acc.id, snap.clone(), now);
+            state.usage_map.insert(acc.id.clone(), snap);
+            updated += 1;
+        }
+    }
+    state.status_msg = format!("Refreshed {updated} account(s)");
+}
+
+fn render_ui(f: &mut Frame, state: &mut TuiState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(3),
+        ])
+        .split(f.area());
+
+    render_header(f, chunks[0], state);
+    render_table(f, chunks[1], state);
+    render_footer(f, chunks[2], state);
+}
+
+fn render_header(f: &mut Frame, area: Rect, state: &TuiState) {
+    let titles = vec!["[1] All", "[2] Claude Code", "[3] Codex"];
+    let auto_badge = if state.autoswitch_on {
+        Span::styled(
+            format!(" AUTO: ON ({} @ {}%) ", state.strategy, state.threshold),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            format!(" AUTO: OFF ({} @ {}%) ", state.strategy, state.threshold),
+            Style::default().fg(Color::Gray).bg(Color::DarkGray),
+        )
+    };
+
+    let tabs = Tabs::new(titles)
+        .select(state.tab.index())
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(Line::from(vec![
+                    Span::styled(
+                        " auth-switch ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    auto_badge,
+                ])),
+        )
+        .highlight_style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
+    f.render_widget(tabs, area);
+}
+
+fn render_table(f: &mut Frame, area: Rect, state: &mut TuiState) {
+    let visible = state.visible_accounts();
+    let header = Row::new(vec![
+        Cell::from("Act"),
+        Cell::from("Provider"),
+        Cell::from("Account / Alias"),
+        Cell::from("Plan"),
+        Cell::from("5h Quota"),
+        Cell::from("7d Quota"),
+        Cell::from("Credits"),
+    ])
+    .style(
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let rows: Vec<Row> = visible
+        .iter()
+        .map(|acc| {
+            let is_active = state
+                .active_ids
+                .get(&acc.provider)
+                .is_some_and(|id| id == &acc.id);
+            let act_mark = if is_active { "*" } else { " " };
+            let label = match (&acc.alias, &acc.email) {
+                (Some(al), Some(em)) => format!("{al} ({em})"),
+                (Some(al), None) => al.clone(),
+                (None, Some(em)) => em.clone(),
+                (None, None) => acc.id.clone(),
+            };
+            let snap = state.usage_map.get(&acc.id);
+            let p5 = snap
+                .and_then(|s| s.primary.as_ref())
+                .map(|w| format_bar(w.used_percent))
+                .unwrap_or_else(|| "-".into());
+            let p7 = snap
+                .and_then(|s| s.secondary.as_ref())
+                .map(|w| format_bar(w.used_percent))
+                .unwrap_or_else(|| "-".into());
+            let credits = snap
+                .and_then(|s| s.reset_credits_count)
+                .map(|c| format!("{c}"))
+                .unwrap_or_else(|| "-".into());
+
+            Row::new(vec![
+                Cell::from(act_mark),
+                Cell::from(acc.provider.display_name()),
+                Cell::from(label),
+                Cell::from(acc.plan.clone().unwrap_or_else(|| "-".into())),
+                Cell::from(p5),
+                Cell::from(p7),
+                Cell::from(credits),
+            ])
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(4),
+            Constraint::Length(13),
+            Constraint::Min(24),
+            Constraint::Length(12),
+            Constraint::Length(18),
+            Constraint::Length(18),
+            Constraint::Length(8),
+        ],
+    )
+    .header(header)
+    .block(Block::default().borders(Borders::ALL).title(" Accounts "))
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    f.render_stateful_widget(table, area, &mut state.table_state);
+}
+
+fn render_footer(f: &mut Frame, area: Rect, state: &TuiState) {
+    let text = format!(
+        "{}  |  [j/k] Move  [Enter] Switch  [r] Refresh  [a] Auto  [x] Reset Credit  [Tab] Filter  [q] Quit",
+        state.status_msg
+    );
+    let p = Paragraph::new(text).block(Block::default().borders(Borders::ALL));
+    f.render_widget(p, area);
+}
+
+fn format_bar(used: f64) -> String {
+    let filled = ((used / 100.0) * 10.0).round() as usize;
+    let filled = filled.min(10);
+    let empty = 10 - filled;
+    format!(
+        "[{}{}] {:>3.0}%",
+        "#".repeat(filled),
+        "-".repeat(empty),
+        used
+    )
+}
