@@ -1,0 +1,23 @@
+# `auth-switch` (`asw`)
+
+Unified cross-platform Rust CLI & `ratatui` dashboard combining **[realiti4/claude-swap](https://github.com/realiti4/claude-swap)** and **[loongphy/codex-auth](https://github.com/loongphy/codex-auth)** for managing **Claude Code** and **OpenAI Codex** accounts side-by-side.
+
+## Highlights
+
+- **Unified Multi-Provider CLI & TUI:** Manage Claude Code and Codex accounts from `asw` / `auth-switch`, with `-p claude|codex` filtering and a live `All | Claude Code | Codex` `ratatui` dashboard.
+- **Secure Storage & Portable Backups:** Secrets are stored in the OS native keyring (Windows Credential Manager, macOS Keychain, Linux Secret Service) with an Argon2id + ChaCha20-Poly1305 encrypted file fallback, plus passphrase-encrypted `.aswb` bundles for moving devices.
+- **Auto-Switching (`asw auto`):** 5 quota strategies (`best`, `weekly-first`, `consume-first`, `priority-consume-first`, `next-available`), separate 5h/7d thresholds, cooldowns, hysteresis, and `--once` cron exit codes.
+- **Isolated Terminal Sessions (`asw run` & `asw map`):** Run parallel accounts per terminal (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`) and bind directories to accounts.
+- **Codex & Legacy Interop:** `codex app-server` daemon reload/restart, `asw reset` for Codex reset credits, `--skip-api` rollout fallback, `--cpa` CLIProxyAPI import/export, and `asw import --from claude-swap|codex-auth` migration.
+- **Data-Driven Protocol Defs & Upstream Sync:** Volatile endpoints, probe model IDs, and plan aliases live in `providers.toml`, tracked against upstream baselines in `upstream/sources.toml`.
+
+## Quick Start
+
+```bash
+cargo install --path crates/auth-switch-cli
+asw add                   # Snapshot active Claude Code / Codex logins
+asw list                  # View 5h/7d quotas and active accounts
+asw                       # Launch unified interactive TUI
+asw switch -p codex work  # Switch active Codex account
+asw auto                  # Watch and auto-rotate before rate limits
+```
