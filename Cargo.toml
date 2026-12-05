@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/auth-switch-core",
+    "crates/auth-switch-claude",
+    "crates/auth-switch-codex",
+    "crates/auth-switch-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/auth-switch/auth-switch"
+description = "Unified multi-provider account switcher and quota manager for Claude Code and Codex"
+
+[workspace.dependencies]
+anyhow = "1.0"
+argon2 = "0.5"
+async-trait = "0.1"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.5"
+crossterm = "0.28"
+directories = "5.0"
+fs2 = "0.4"
+keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync-secret-service"] }
+rand = "0.8"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rpassword = "7.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.41", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.11", features = ["v4"] }
+
+# Dev dependencies
+tempfile = "3.13"
+wiremock = "0.6"
