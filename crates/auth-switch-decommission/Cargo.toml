@@ -1,0 +1,23 @@
+[package]
+name = "auth-switch-decommission"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "asw-decommission"
+path = "src/main.rs"
+
+[dependencies]
+auth-switch-antigravity = { path = "../auth-switch-antigravity" }
+auth-switch-claude = { path = "../auth-switch-claude" }
+auth-switch-codex = { path = "../auth-switch-codex" }
+auth-switch-core = { path = "../auth-switch-core" }
+crossterm.workspace = true
+rpassword.workspace = true
+tokio = { version = "1.41", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true

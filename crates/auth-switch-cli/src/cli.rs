@@ -22,7 +22,7 @@ use auth_switch_core::autoswitch::{
 };
 use auth_switch_core::backup::{
     delete_remote_account, download_account_backup, download_backup, list_remote_accounts,
-    upload_account_backup, validate_backup_url, RemoteAccountBackup,
+    upload_captured_accounts, validate_backup_url, RemoteAccountBackup,
 };
 use auth_switch_core::error::{CoreError, Result};
 use auth_switch_core::http::build_http_client;
@@ -35,9 +35,10 @@ use auth_switch_core::registry::{Registry, RegistryStore};
 use auth_switch_core::session::SessionManager;
 use auth_switch_core::usage_store::UsageStore;
 use auth_switch_core::vault::{
-    decrypt_bundle_bytes, delete_backup_credentials, encrypt_bundle_bytes, export_bundle,
-    get_backup_credentials, import_bundle, set_backup_credentials, write_private_file,
-    BackupCredentials, ExportedAccountEntry, HybridVault, PortableBundlePayload, SecretVault,
+    decrypt_bundle_bytes, delete_backup_credentials, delete_keyring_probe, export_bundle,
+    get_backup_credentials, import_bundle, set_backup_credentials, wipe_config_dirs,
+    write_private_file, BackupCredentials, ExportedAccountEntry, HybridVault,
+    PortableBundlePayload, SecretVault,
 };
 
 use crate::json_output::{
@@ -236,6 +237,27 @@ pub enum Commands {
         passphrase_env: Option<String>,
         #[arg(long = "keep-live")]
         keep_live: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Back up all logins online, wipe all local credentials/config, and uninstall auth-switch
+    Decommission {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
+        #[arg(long = "pin-env")]
+        pin_env: Option<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "passphrase-env")]
+        passphrase_env: Option<String>,
+        #[arg(long = "skip-backup")]
+        skip_backup: bool,
+        #[arg(long = "keep-live")]
+        keep_live: bool,
+        #[arg(long = "keep-binary")]
+        keep_binary: bool,
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -632,6 +654,31 @@ async fn execute(cli: Cli) -> Result<i32> {
                 passphrase.as_deref(),
                 passphrase_env.as_deref(),
                 keep_live,
+                yes,
+            )
+            .await
+        }
+        Some(Commands::Decommission {
+            url,
+            pin,
+            pin_env,
+            passphrase,
+            passphrase_env,
+            skip_backup,
+            keep_live,
+            keep_binary,
+            yes,
+        }) => {
+            cmd_decommission(
+                &ctx,
+                url.as_deref(),
+                pin.as_deref(),
+                pin_env.as_deref(),
+                passphrase.as_deref(),
+                passphrase_env.as_deref(),
+                skip_backup,
+                keep_live,
+                keep_binary,
                 yes,
             )
             .await
@@ -1541,23 +1588,13 @@ async fn upload_accounts_individually(
     pin: &str,
     passphrase: &str,
 ) -> Result<usize> {
-    let mut uploaded = 0usize;
+    let mut pairs = Vec::with_capacity(accounts.len());
     for acc in accounts {
-        let Some(secret) = vault.get_secret(&acc.id)? else {
-            continue;
-        };
-        let payload = PortableBundlePayload {
-            exported_at: Utc::now().timestamp(),
-            accounts: vec![ExportedAccountEntry {
-                summary: (*acc).clone(),
-                secret,
-            }],
-        };
-        let bytes = encrypt_bundle_bytes(&payload, passphrase)?;
-        upload_account_backup(http, url, pin, acc, &bytes).await?;
-        uploaded += 1;
+        if let Some(secret) = vault.get_secret(&acc.id)? {
+            pairs.push(((*acc).clone(), secret));
+        }
     }
-    Ok(uploaded)
+    upload_captured_accounts(http, url, pin, passphrase, &pairs).await
 }
 
 pub(crate) async fn upload_configured_backup(
@@ -2116,6 +2153,184 @@ async fn cmd_handoff(
         "Backed up {uploaded} account(s) to {url} and cleared local credentials. Run `asw restore --url {url}` on your next device."
     );
     Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_decommission(
+    ctx: &AppContext,
+    url_override: Option<&str>,
+    pin_override: Option<&str>,
+    pin_env: Option<&str>,
+    passphrase_override: Option<&str>,
+    passphrase_env: Option<&str>,
+    skip_backup: bool,
+    keep_live: bool,
+    keep_binary: bool,
+    yes: bool,
+) -> Result<i32> {
+    let mut backup_params = None;
+    if !skip_backup {
+        backup_params = Some(resolve_backup_params(
+            ctx,
+            url_override,
+            pin_override,
+            pin_env,
+            passphrase_override,
+            passphrase_env,
+            true,
+        )?);
+        if ctx.store.load()?.accounts.is_empty() {
+            let _ = capture_active_accounts(ctx, None, None).await?;
+        }
+    }
+
+    let reg = ctx.store.load()?;
+    let accounts = reg.accounts_for(None);
+    if !skip_backup && accounts.is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "no accounts registered or active to back up (pass --skip-backup to wipe anyway)"
+                .into(),
+        ));
+    }
+
+    if !yes && io::stdin().is_terminal() {
+        let prompt = if let Some((ref url, _, _)) = backup_params {
+            format!(
+                "Upload {} account(s) to {url} and PERMANENTLY remove all local credentials, config, and auth-switch? [y/N]: ",
+                accounts.len()
+            )
+        } else {
+            "PERMANENTLY remove all local credentials, config, and auth-switch WITHOUT backing up? [y/N]: "
+                .to_string()
+        };
+        let answer = prompt_line(&prompt)?;
+        if !matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Aborted.");
+            return Ok(1);
+        }
+    }
+
+    if let Some((url, pin, passphrase)) = backup_params {
+        let uploaded = upload_accounts_individually(
+            &accounts,
+            ctx.vault.as_ref(),
+            &ctx.http,
+            &url,
+            &pin,
+            &passphrase,
+        )
+        .await?;
+        if uploaded == 0 {
+            return Err(CoreError::InvalidArgument(
+                "no account secrets found to back up".into(),
+            ));
+        }
+        println!("Backed up {uploaded} account(s) to {url}.");
+    }
+
+    for acc in &accounts {
+        let _ = ctx.vault.delete_secret(&acc.id);
+    }
+    let _ = delete_backup_credentials(ctx.vault.as_ref());
+    let _ = delete_keyring_probe();
+
+    if !keep_live {
+        for adapter in ctx.adapters.values() {
+            adapter.clear_active().await?;
+        }
+    }
+
+    wipe_config_dirs(ctx.store.config_dir())?;
+
+    if !keep_binary {
+        uninstall_self_binaries()?;
+    }
+
+    println!("Decommissioned this device. All local auth-switch credentials, config, and traces removed.");
+    Ok(0)
+}
+
+fn uninstall_self_binaries() -> Result<()> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(());
+    };
+    let stem = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if stem != "asw" && stem != "auth-switch" {
+        return Ok(());
+    }
+    let Some(bin_dir) = exe.parent() else {
+        return Ok(());
+    };
+    let is_dedicated_install_dir = bin_dir.file_name() == Some(std::ffi::OsStr::new("bin"))
+        && bin_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == std::ffi::OsStr::new("auth-switch"));
+
+    #[cfg(not(windows))]
+    {
+        for name in ["asw", "auth-switch"] {
+            let p = bin_dir.join(name);
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        if is_dedicated_install_dir {
+            let _ = std::fs::remove_dir(bin_dir);
+            if let Some(parent) = bin_dir.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if is_dedicated_install_dir && std::env::var_os("AUTH_SWITCH_HOME").is_none() {
+            remove_dir_from_user_path_windows(bin_dir);
+        }
+
+        let asw_exe = bin_dir.join("asw.exe");
+        let auth_switch_exe = bin_dir.join("auth-switch.exe");
+        let mut inner = format!(
+            "ping 127.0.0.1 -n 2 >NUL & del /F /Q \"{}\" \"{}\" 2>NUL",
+            asw_exe.display(),
+            auth_switch_exe.display(),
+        );
+        if is_dedicated_install_dir {
+            if let Some(parent) = bin_dir.parent() {
+                inner.push_str(&format!(
+                    " & rmdir /S /Q \"{}\" 2>NUL & rmdir \"{}\" 2>NUL",
+                    bin_dir.display(),
+                    parent.display()
+                ));
+            }
+        }
+        let _ = std::process::Command::new("cmd.exe")
+            .current_dir(std::env::temp_dir())
+            .raw_arg(format!("/C \"{inner}\""))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_dir_from_user_path_windows(dir: &Path) {
+    let dir_str = dir.to_string_lossy().replace('\'', "''");
+    let ps = format!(
+        "$p=[Environment]::GetEnvironmentVariable('Path','User'); if($p){{$n=($p -split ';' | Where-Object {{ $_ -ne '' -and $_ -ne '{dir_str}' }}) -join ';'; [Environment]::SetEnvironmentVariable('Path',$n,'User')}}"
+    );
+    let _ = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .output();
 }
 
 fn cmd_config(ctx: &AppContext, action: ConfigCmd) -> Result<i32> {

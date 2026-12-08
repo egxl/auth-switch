@@ -787,3 +787,142 @@ async fn cli_handoff_uploads_and_wipes_local_credentials() {
     let parsed_new: serde_json::Value = serde_json::from_slice(&list_new.stdout).unwrap();
     assert_eq!(parsed_new["accounts"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_decommission_uploads_wipes_config_and_removes_binaries() {
+    use wiremock::{
+        matchers::{method, path_regex},
+        Mock, ResponseTemplate,
+    };
+
+    let (server, store) = mount_per_account_backup_server("554433").await;
+    Mock::given(method("PUT"))
+        .and(path_regex("^/fail/.*"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let asw_root = dir.path().join("appdata").join("auth-switch");
+    let asw_home = asw_root.join("config");
+    let claude_dir = home.join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(
+        claude_dir.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"at-decomm","refreshToken":"rt-decomm","subscriptionType":"max"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        claude_dir.join(".claude.json"),
+        r#"{"theme":"light","oauthAccount":{"accountUuid":"cl-uuid-dc","emailAddress":"dc@example.com"}}"#,
+    )
+    .unwrap();
+
+    // Install copied test binaries in an isolated dedicated auth-switch/bin folder
+    let bin_root = dir.path().join("install").join("auth-switch");
+    let bin_dir = bin_root.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe_name = if cfg!(windows) { "asw.exe" } else { "asw" };
+    let alt_name = if cfg!(windows) {
+        "auth-switch.exe"
+    } else {
+        "auth-switch"
+    };
+    let copied_asw = bin_dir.join(exe_name);
+    let copied_alt = bin_dir.join(alt_name);
+    std::fs::copy(asw_bin(), &copied_asw).unwrap();
+    std::fs::copy(asw_bin(), &copied_alt).unwrap();
+
+    // Failed upload must keep everything intact
+    let fail_out = Command::new(&copied_asw)
+        .args([
+            "decommission",
+            "--url",
+            &format!("{}/fail", server.uri()),
+            "--pin-env",
+            "TEST_DC_PIN",
+            "--passphrase-env",
+            "TEST_DC_PASS",
+            "--yes",
+        ])
+        .env("AUTH_SWITCH_HOME", &asw_home)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("AGY_AUTH_STORAGE", "file")
+        .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
+        .env(
+            "AGY_AUTH_AGY_SETTINGS_FILE",
+            dir.path().join("no-agy-settings.json"),
+        )
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("TEST_DC_PIN", "554433")
+        .env("TEST_DC_PASS", "decomm-passphrase")
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    assert!(asw_home.exists());
+    assert!(copied_asw.exists());
+    assert!(claude_dir.join(".credentials.json").exists());
+
+    // Successful decommission backs up, wipes live + config dir, and removes binaries
+    let ok_out = Command::new(&copied_asw)
+        .args([
+            "decommission",
+            "--url",
+            &server.uri(),
+            "--pin-env",
+            "TEST_DC_PIN",
+            "--passphrase-env",
+            "TEST_DC_PASS",
+            "--yes",
+        ])
+        .env("AUTH_SWITCH_HOME", &asw_home)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("AGY_AUTH_STORAGE", "file")
+        .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
+        .env(
+            "AGY_AUTH_AGY_SETTINGS_FILE",
+            dir.path().join("no-agy-settings.json"),
+        )
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("TEST_DC_PIN", "554433")
+        .env("TEST_DC_PASS", "decomm-passphrase")
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "decommission stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(store.lock().unwrap().contains_key("claude:cl-uuid-dc"));
+    assert!(!asw_root.exists(), "auth-switch config root should be gone");
+    assert!(!claude_dir.join(".credentials.json").exists());
+
+    let claude_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(claude_dir.join(".claude.json")).unwrap())
+            .unwrap();
+    assert_eq!(claude_cfg["theme"], "light");
+    assert!(claude_cfg.get("oauthAccount").is_none());
+
+    // Wait briefly for Windows background cmd self-delete to finish
+    for _ in 0..30 {
+        if !copied_asw.exists() && !copied_alt.exists() && !bin_root.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    assert!(!copied_asw.exists(), "asw binary should be deleted");
+    assert!(!copied_alt.exists(), "auth-switch binary should be deleted");
+    assert!(
+        !bin_root.exists(),
+        "dedicated auth-switch install folder should be removed"
+    );
+}
