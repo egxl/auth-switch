@@ -14,9 +14,9 @@ use auth_switch_core::provider::{
 use auth_switch_core::providers_config::ClaudeProviderDefs;
 
 use crate::credentials::{
-    extract_claude_identity, read_live_credentials, read_oauth_account, resolve_claude_config_dir,
-    resolve_claude_global_config_path, write_live_credentials, write_oauth_account,
-    ClaudeCredentialPayload,
+    delete_live_credentials, extract_claude_identity, read_live_credentials, read_oauth_account,
+    resolve_claude_config_dir, resolve_claude_global_config_path, write_live_credentials,
+    write_oauth_account, ClaudeCredentialPayload,
 };
 use crate::locks::acquire_claude_locks;
 use crate::oauth::{probe_usage, RefreshGate};
@@ -141,6 +141,17 @@ impl ProviderAdapter for ClaudeAdapter {
             message: Some("Updated live Claude Code credentials".into()),
             ..Default::default()
         })
+    }
+
+    async fn clear_active(&self) -> Result<()> {
+        let config_dir = resolve_claude_config_dir();
+        let global_cfg = resolve_claude_global_config_path();
+        let _locks = acquire_claude_locks(&config_dir, &global_cfg)?;
+        delete_live_credentials(&config_dir)?;
+        if global_cfg.exists() {
+            write_oauth_account(&global_cfg, None)?;
+        }
+        Ok(())
     }
 
     async fn refresh_secret(

@@ -72,6 +72,23 @@ pub fn write_live_credentials(config_dir: &Path, creds: &Value) -> Result<()> {
     write_private_file(&path, serialized.as_bytes())
 }
 
+pub fn delete_live_credentials(config_dir: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let svc = keychain_service_name(config_dir);
+        let _ = std::process::Command::new("security")
+            .args(["delete-generic-password", "-s", &svc])
+            .status();
+    }
+
+    let path = credentials_file_path(config_dir);
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub fn read_oauth_account(global_config_path: &Path) -> Result<Option<Value>> {
     if !global_config_path.exists() {
         return Ok(None);

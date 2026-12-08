@@ -212,6 +212,23 @@ pub enum Commands {
         #[arg(long = "no-save")]
         no_save: bool,
     },
+    /// Back up all logins online, then delete local asw and active CLI credentials
+    Handoff {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
+        #[arg(long = "pin-env")]
+        pin_env: Option<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "passphrase-env")]
+        passphrase_env: Option<String>,
+        #[arg(long = "keep-live")]
+        keep_live: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
     /// Manage configuration settings and providers.toml overrides
     Config {
         #[command(subcommand)]
@@ -552,6 +569,27 @@ async fn execute(cli: Cli) -> Result<i32> {
                 passphrase.as_deref(),
                 passphrase_env.as_deref(),
                 no_save,
+            )
+            .await
+        }
+        Some(Commands::Handoff {
+            url,
+            pin,
+            pin_env,
+            passphrase,
+            passphrase_env,
+            keep_live,
+            yes,
+        }) => {
+            cmd_handoff(
+                &ctx,
+                url.as_deref(),
+                pin.as_deref(),
+                pin_env.as_deref(),
+                passphrase.as_deref(),
+                passphrase_env.as_deref(),
+                keep_live,
+                yes,
             )
             .await
         }
@@ -1640,21 +1678,26 @@ async fn cmd_backup(
     }
 }
 
-async fn cmd_restore(
+async fn resolve_backup_params(
     ctx: &AppContext,
     url_override: Option<&str>,
     pin_override: Option<&str>,
     pin_env: Option<&str>,
     passphrase_override: Option<&str>,
     passphrase_env: Option<&str>,
-    no_save: bool,
-) -> Result<i32> {
+    prompt_url_if_missing: bool,
+) -> Result<(String, String, String)> {
     let reg = ctx.store.load()?;
     let url = match url_override.or(reg.settings.backup.url.as_deref()) {
         Some(u) => validate_backup_url(u)?.to_string(),
-        None => {
+        None if prompt_url_if_missing => {
             let raw = prompt_line("Backup endpoint URL: ")?;
             validate_backup_url(&raw)?.to_string()
+        }
+        None => {
+            return Err(CoreError::InvalidArgument(
+                "backup URL not configured; run `asw backup init` or pass --url".into(),
+            ));
         }
     };
     let stored = get_backup_credentials(ctx.vault.as_ref())?;
@@ -1685,6 +1728,28 @@ async fn cmd_restore(
             }
         },
     };
+    Ok((url, pin, passphrase))
+}
+
+async fn cmd_restore(
+    ctx: &AppContext,
+    url_override: Option<&str>,
+    pin_override: Option<&str>,
+    pin_env: Option<&str>,
+    passphrase_override: Option<&str>,
+    passphrase_env: Option<&str>,
+    no_save: bool,
+) -> Result<i32> {
+    let (url, pin, passphrase) = resolve_backup_params(
+        ctx,
+        url_override,
+        pin_override,
+        pin_env,
+        passphrase_override,
+        passphrase_env,
+        true,
+    )
+    .await?;
 
     let raw = download_backup(&ctx.http, &url, &pin).await?;
     let bundle = decrypt_bundle_bytes(&raw, &passphrase)?;
@@ -1698,6 +1763,95 @@ async fn cmd_restore(
         })?;
     }
     println!("Restored {n} account(s) from online backup.");
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_handoff(
+    ctx: &AppContext,
+    url_override: Option<&str>,
+    pin_override: Option<&str>,
+    pin_env: Option<&str>,
+    passphrase_override: Option<&str>,
+    passphrase_env: Option<&str>,
+    keep_live: bool,
+    yes: bool,
+) -> Result<i32> {
+    let (url, pin, passphrase) = resolve_backup_params(
+        ctx,
+        url_override,
+        pin_override,
+        pin_env,
+        passphrase_override,
+        passphrase_env,
+        true,
+    )
+    .await?;
+
+    if ctx.store.load()?.accounts.is_empty() {
+        let _ = capture_active_accounts(ctx, None, None).await?;
+    }
+    let reg = ctx.store.load()?;
+    if reg.accounts.is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "no accounts registered or active to hand off".into(),
+        ));
+    }
+
+    let payload = build_portable_bundle(&reg, ctx.vault.as_ref(), None)?;
+    let count = payload.accounts.len();
+    if count == 0 {
+        return Err(CoreError::InvalidArgument(
+            "no account secrets found to hand off".into(),
+        ));
+    }
+
+    if !yes && io::stdin().is_terminal() {
+        let scope = if keep_live {
+            "asw accounts"
+        } else {
+            "asw accounts and active CLI credentials"
+        };
+        let answer = prompt_line(&format!(
+            "Upload {count} account(s) to {url} and delete local {scope}? [y/N]: "
+        ))?;
+        if !matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Aborted.");
+            return Ok(1);
+        }
+    }
+
+    // Upload before deleting anything locally so a failed upload never causes data loss.
+    let bytes = encrypt_bundle_bytes(&payload, &passphrase)?;
+    upload_backup(&ctx.http, &url, &pin, &bytes).await?;
+
+    let ids: Vec<String> = reg.accounts.iter().map(|a| a.id.clone()).collect();
+    for id in &ids {
+        let _ = ctx.vault.delete_secret(id);
+        let sess_dir = ctx.sessions.session_dir_for(id);
+        if sess_dir.exists() {
+            let _ = std::fs::remove_dir_all(&sess_dir);
+        }
+    }
+    ctx.store.update(|r| {
+        r.accounts.clear();
+        r.active.clear();
+        r.previous_active.clear();
+        r.directory_mappings.clear();
+        r.settings.backup.auto_upload = false;
+        Ok(())
+    })?;
+    let _ = clean_cache_files(ctx.store.config_dir());
+
+    if !keep_live {
+        for adapter in ctx.adapters.values() {
+            adapter.clear_active().await?;
+        }
+    }
+
+    println!(
+        "Backed up {count} account(s) to {url} and cleared local credentials. Run `asw restore --url {url}` on your next device."
+    );
     Ok(0)
 }
 
@@ -1728,8 +1882,7 @@ fn cmd_config(ctx: &AppContext, action: ConfigCmd) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_clean(ctx: &AppContext) -> Result<i32> {
-    let dir = ctx.store.config_dir();
+fn clean_cache_files(dir: &Path) -> usize {
     let mut removed = 0usize;
     for file in ["registry.json.bak", "cache/usage.json"] {
         let p = dir.join(file);
@@ -1737,6 +1890,11 @@ fn cmd_clean(ctx: &AppContext) -> Result<i32> {
             removed += 1;
         }
     }
+    removed
+}
+
+fn cmd_clean(ctx: &AppContext) -> Result<i32> {
+    let removed = clean_cache_files(ctx.store.config_dir());
     println!("Cleaned {removed} cached/backup file(s).");
     Ok(0)
 }

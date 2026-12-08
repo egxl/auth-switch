@@ -99,6 +99,12 @@ impl ProviderAdapter for AntigravityAdapter {
         })
     }
 
+    async fn clear_active(&self) -> Result<()> {
+        Storage::resolve(&self.defs.antigravity)?
+            .clear_live_token()
+            .await
+    }
+
     async fn refresh_secret(
         &self,
         _account: &AccountSummary,

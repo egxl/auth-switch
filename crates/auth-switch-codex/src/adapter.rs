@@ -13,8 +13,8 @@ use auth_switch_core::provider::{
 use auth_switch_core::providers_config::ProvidersConfig;
 
 use crate::auth_json::{
-    parse_codex_auth_value, read_auth_json, resolve_codex_home, to_captured_credential,
-    write_auth_json,
+    delete_auth_json, parse_codex_auth_value, read_auth_json, resolve_codex_home,
+    to_captured_credential, write_auth_json,
 };
 use crate::daemon::{coordinate_codex_daemon, DaemonOutcome};
 use crate::session::prepare_codex_session;
@@ -85,6 +85,11 @@ impl ProviderAdapter for CodexAdapter {
             daemon_restarted: outcome == DaemonOutcome::Restarted,
             daemon_reloaded: outcome == DaemonOutcome::Reloaded,
         })
+    }
+
+    async fn clear_active(&self) -> Result<()> {
+        let home = resolve_codex_home();
+        delete_auth_json(&home)
     }
 
     async fn refresh_secret(
