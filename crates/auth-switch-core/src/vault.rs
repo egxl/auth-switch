@@ -267,10 +267,7 @@ pub fn delete_backup_credentials(vault: &dyn SecretVault) -> Result<()> {
     vault.delete_secret(BACKUP_CREDENTIALS_KEY)
 }
 
-pub fn encrypt_bundle_bytes(
-    payload: &PortableBundlePayload,
-    passphrase: &str,
-) -> Result<Vec<u8>> {
+pub fn encrypt_bundle_bytes(payload: &PortableBundlePayload, passphrase: &str) -> Result<Vec<u8>> {
     if passphrase.is_empty() {
         return Err(CoreError::InvalidArgument(
             "export passphrase cannot be empty".into(),

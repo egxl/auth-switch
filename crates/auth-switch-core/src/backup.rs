@@ -45,11 +45,7 @@ pub async fn upload_backup(
 }
 
 /// Download an encrypted `.aswb` bundle from a PIN-protected backup endpoint via HTTP GET.
-pub async fn download_backup(
-    client: &reqwest::Client,
-    url: &str,
-    pin: &str,
-) -> Result<String> {
+pub async fn download_backup(client: &reqwest::Client, url: &str, pin: &str) -> Result<String> {
     let url = validate_backup_url(url)?;
     if pin.trim().is_empty() {
         return Err(CoreError::InvalidArgument(
@@ -106,9 +102,9 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/backup"))
             .and(header(BACKUP_PIN_HEADER, "847291"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(
-                std::str::from_utf8(payload).unwrap(),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(std::str::from_utf8(payload).unwrap()),
+            )
             .mount(&server)
             .await;
 
@@ -118,9 +114,7 @@ mod tests {
         upload_backup(&client, &endpoint, "847291", payload)
             .await
             .unwrap();
-        let fetched = download_backup(&client, &endpoint, "847291")
-            .await
-            .unwrap();
+        let fetched = download_backup(&client, &endpoint, "847291").await.unwrap();
         assert_eq!(fetched.as_bytes(), payload);
     }
 

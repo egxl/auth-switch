@@ -243,8 +243,16 @@ pub async fn run_tui(
                         }
                     }
                     KeyCode::Char('r') => {
-                        refresh_all(&mut state, &store, &vault, &usage_store, &adapters, &http, true)
-                            .await;
+                        refresh_all(
+                            &mut state,
+                            &store,
+                            &vault,
+                            &usage_store,
+                            &adapters,
+                            &http,
+                            true,
+                        )
+                        .await;
                         last_tick = Instant::now();
                     }
                     KeyCode::Char('b') => {
@@ -284,7 +292,16 @@ pub async fn run_tui(
         }
 
         if last_tick.elapsed() >= refresh_interval {
-            refresh_all(&mut state, &store, &vault, &usage_store, &adapters, &http, false).await;
+            refresh_all(
+                &mut state,
+                &store,
+                &vault,
+                &usage_store,
+                &adapters,
+                &http,
+                false,
+            )
+            .await;
             last_tick = Instant::now();
         }
     };
