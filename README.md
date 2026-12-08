@@ -29,5 +29,6 @@ asw                       # Launch unified interactive TUI
 asw switch -p codex work  # Switch active Codex account
 asw auto                  # Watch and auto-rotate before rate limits
 asw backup init --url <endpoint>  # Configure auto-backup and upload immediately
+asw handoff --url <endpoint>      # Back up online, then wipe local credentials
 asw restore --url <endpoint>      # Restore logins + auto-backup config on a new device
 ```

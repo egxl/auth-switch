@@ -260,6 +260,9 @@ pub trait ProviderAdapter: Send + Sync {
         secret: &SecretBlob,
         opts: &SwitchOptions,
     ) -> Result<SwitchEffect>;
+    async fn clear_active(&self) -> Result<()> {
+        Ok(())
+    }
     async fn refresh_secret(
         &self,
         account: &AccountSummary,

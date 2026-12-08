@@ -85,6 +85,21 @@ impl Storage {
         self.write_token(token, &lock).await
     }
 
+    pub async fn clear_live_token(&self) -> Result<()> {
+        let lock = Arc::new(self.lock().await?);
+        restore_file(&self.token_path, None)?;
+        let _ = self
+            .keyring_call(move |entry| {
+                let _lock = lock;
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            })
+            .await;
+        Ok(())
+    }
+
     async fn write_token(&self, token: &AgyTokenFile, lock: &Arc<File>) -> Result<WriteSummary> {
         let data = serde_json::to_vec(token)?;
         let before = read_optional(&self.token_path);

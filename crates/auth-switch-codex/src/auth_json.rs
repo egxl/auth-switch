@@ -47,6 +47,15 @@ pub fn write_auth_json(codex_home: &Path, auth_json: &Value) -> Result<()> {
     write_private_file(&path, serialized.as_bytes())
 }
 
+pub fn delete_auth_json(codex_home: &Path) -> Result<()> {
+    let path = auth_json_path(codex_home);
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedCodexAuth {
     pub account_id: String,

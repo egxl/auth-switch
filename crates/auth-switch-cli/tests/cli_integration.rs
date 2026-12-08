@@ -518,3 +518,193 @@ async fn cli_backup_init_auto_upload_and_restore() {
     );
     assert!(slot.lock().unwrap().is_some());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_handoff_uploads_and_wipes_local_credentials() {
+    use std::sync::{Arc, Mutex};
+    use wiremock::{
+        matchers::{header, method, path},
+        Mock, MockServer, Request, Respond, ResponseTemplate,
+    };
+
+    struct StoreRespond {
+        slot: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+    impl Respond for StoreRespond {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            *self.slot.lock().unwrap() = Some(request.body.clone());
+            ResponseTemplate::new(200)
+        }
+    }
+
+    struct LoadRespond {
+        slot: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+    impl Respond for LoadRespond {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            match self.slot.lock().unwrap().as_ref() {
+                Some(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
+                None => ResponseTemplate::new(404),
+            }
+        }
+    }
+
+    let slot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/backup"))
+        .and(header("x-backup-pin", "998877"))
+        .respond_with(StoreRespond { slot: slot.clone() })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/backup"))
+        .and(header("x-backup-pin", "998877"))
+        .respond_with(LoadRespond { slot: slot.clone() })
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/fail"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let asw_home = dir.path().join("asw1");
+    let asw_home_2 = dir.path().join("asw2");
+    let claude_dir = home.join(".claude");
+    let codex_dir = home.join(".codex");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(
+        claude_dir.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"at-handoff","refreshToken":"rt-handoff","subscriptionType":"max"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        claude_dir.join(".claude.json"),
+        r#"{"theme":"dark","oauthAccount":{"accountUuid":"cl-uuid-ho","emailAddress":"ho@example.com"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        codex_dir.join("auth.json"),
+        r#"{"OPENAI_API_KEY":"sk-handoff-123"}"#,
+    )
+    .unwrap();
+
+    // Failed handoff must preserve local credentials
+    let fail_out = Command::new(asw_bin())
+        .args([
+            "handoff",
+            "--url",
+            &format!("{}/fail", server.uri()),
+            "--pin-env",
+            "TEST_HO_PIN",
+            "--passphrase-env",
+            "TEST_HO_PASS",
+            "--yes",
+        ])
+        .env("AUTH_SWITCH_HOME", &asw_home)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("AGY_AUTH_STORAGE", "file")
+        .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
+        .env(
+            "AGY_AUTH_AGY_SETTINGS_FILE",
+            dir.path().join("no-agy-settings.json"),
+        )
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env("CODEX_HOME", &codex_dir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("TEST_HO_PIN", "998877")
+        .env("TEST_HO_PASS", "handoff-passphrase")
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    assert!(claude_dir.join(".credentials.json").exists());
+    assert!(codex_dir.join("auth.json").exists());
+
+    // Successful handoff uploads bundle and wipes local asw + active CLI credentials
+    let ok_out = Command::new(asw_bin())
+        .args([
+            "handoff",
+            "--url",
+            &format!("{}/backup", server.uri()),
+            "--pin-env",
+            "TEST_HO_PIN",
+            "--passphrase-env",
+            "TEST_HO_PASS",
+            "--yes",
+        ])
+        .env("AUTH_SWITCH_HOME", &asw_home)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("AGY_AUTH_STORAGE", "file")
+        .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
+        .env(
+            "AGY_AUTH_AGY_SETTINGS_FILE",
+            dir.path().join("no-agy-settings.json"),
+        )
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env("CODEX_HOME", &codex_dir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("TEST_HO_PIN", "998877")
+        .env("TEST_HO_PASS", "handoff-passphrase")
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "handoff stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(slot.lock().unwrap().is_some());
+    assert!(!claude_dir.join(".credentials.json").exists());
+    assert!(!codex_dir.join("auth.json").exists());
+    let claude_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(claude_dir.join(".claude.json")).unwrap())
+            .unwrap();
+    assert_eq!(claude_cfg["theme"], "dark");
+    assert!(claude_cfg.get("oauthAccount").is_none());
+
+    let list_old = Command::new(asw_bin())
+        .args(["list", "--json", "--skip-api"])
+        .env("AUTH_SWITCH_HOME", &asw_home)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .output()
+        .unwrap();
+    let parsed_old: serde_json::Value = serde_json::from_slice(&list_old.stdout).unwrap();
+    assert_eq!(parsed_old["accounts"].as_array().unwrap().len(), 0);
+
+    // Restore onto new device
+    let restore_out = Command::new(asw_bin())
+        .args([
+            "restore",
+            "--url",
+            &format!("{}/backup", server.uri()),
+            "--pin-env",
+            "TEST_HO_PIN",
+            "--passphrase-env",
+            "TEST_HO_PASS",
+        ])
+        .env("AUTH_SWITCH_HOME", &asw_home_2)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("TEST_HO_PIN", "998877")
+        .env("TEST_HO_PASS", "handoff-passphrase")
+        .output()
+        .unwrap();
+    assert!(restore_out.status.success());
+
+    let list_new = Command::new(asw_bin())
+        .args(["list", "--json", "--skip-api"])
+        .env("AUTH_SWITCH_HOME", &asw_home_2)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .output()
+        .unwrap();
+    let parsed_new: serde_json::Value = serde_json::from_slice(&list_new.stdout).unwrap();
+    assert_eq!(parsed_new["accounts"].as_array().unwrap().len(), 2);
+}
