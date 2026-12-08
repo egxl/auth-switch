@@ -20,7 +20,10 @@ use auth_switch_core::autoswitch::{
     evaluate_provider, AccountCandidate, AutoSwitchConfig, AutoSwitchDecision, AutoSwitchState,
     AutoSwitchStrategy,
 };
-use auth_switch_core::backup::{download_backup, upload_backup, validate_backup_url};
+use auth_switch_core::backup::{
+    delete_remote_account, download_account_backup, download_backup, list_remote_accounts,
+    upload_account_backup, validate_backup_url, RemoteAccountBackup,
+};
 use auth_switch_core::error::{CoreError, Result};
 use auth_switch_core::http::build_http_client;
 use auth_switch_core::provider::{
@@ -183,22 +186,28 @@ pub enum Commands {
         #[arg(long = "passphrase-env")]
         passphrase_env: Option<String>,
     },
-    /// Manage or upload encrypted online backups protected by a PIN
+    /// Manage or upload per-account encrypted online backups protected by a PIN
     #[command(args_conflicts_with_subcommands = true)]
     Backup {
         #[command(subcommand)]
         action: Option<BackupCmd>,
+        selector: Option<String>,
         #[arg(long)]
         quiet: bool,
         #[arg(long)]
         url: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
         #[arg(long = "pin-env")]
         pin_env: Option<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
         #[arg(long = "passphrase-env")]
         passphrase_env: Option<String>,
     },
-    /// Download and restore accounts from an encrypted online backup
+    /// Download and restore one or all accounts from encrypted online backups
     Restore {
+        selector: Option<String>,
         #[arg(long)]
         url: Option<String>,
         #[arg(long)]
@@ -212,8 +221,9 @@ pub enum Commands {
         #[arg(long = "no-save")]
         no_save: bool,
     },
-    /// Back up all logins online, then delete local asw and active CLI credentials
+    /// Back up one or all logins online, then delete local credentials
     Handoff {
+        selector: Option<String>,
         #[arg(long)]
         url: Option<String>,
         #[arg(long)]
@@ -279,6 +289,25 @@ pub enum BackupCmd {
         auto_upload: bool,
         #[arg(long = "no-upload")]
         no_upload: bool,
+    },
+    /// List all account backups stored on the server
+    List {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
+        #[arg(long = "pin-env")]
+        pin_env: Option<String>,
+    },
+    /// Delete a backed-up account from the server
+    Delete {
+        selector: String,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
+        #[arg(long = "pin-env")]
+        pin_env: Option<String>,
     },
     /// Show online backup configuration and credential status
     Status,
@@ -538,22 +567,31 @@ async fn execute(cli: Cli) -> Result<i32> {
         }) => cmd_import(&ctx, &path, from, cpa, alias, passphrase_env.as_deref()).await,
         Some(Commands::Backup {
             action,
+            selector,
             quiet,
             url,
+            pin,
             pin_env,
+            passphrase,
             passphrase_env,
         }) => {
             cmd_backup(
                 &ctx,
+                provider_filter,
                 action,
+                selector.as_deref(),
                 quiet,
                 url.as_deref(),
+                pin.as_deref(),
                 pin_env.as_deref(),
+                passphrase.as_deref(),
                 passphrase_env.as_deref(),
+                cli.json,
             )
             .await
         }
         Some(Commands::Restore {
+            selector,
             url,
             pin,
             pin_env,
@@ -563,6 +601,8 @@ async fn execute(cli: Cli) -> Result<i32> {
         }) => {
             cmd_restore(
                 &ctx,
+                provider_filter,
+                selector.as_deref(),
                 url.as_deref(),
                 pin.as_deref(),
                 pin_env.as_deref(),
@@ -573,6 +613,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             .await
         }
         Some(Commands::Handoff {
+            selector,
             url,
             pin,
             pin_env,
@@ -583,6 +624,8 @@ async fn execute(cli: Cli) -> Result<i32> {
         }) => {
             cmd_handoff(
                 &ctx,
+                provider_filter,
+                selector.as_deref(),
                 url.as_deref(),
                 pin.as_deref(),
                 pin_env.as_deref(),
@@ -1490,6 +1533,33 @@ fn apply_portable_bundle(ctx: &AppContext, bundle: PortableBundlePayload) -> Res
     Ok(n)
 }
 
+async fn upload_accounts_individually(
+    accounts: &[&AccountSummary],
+    vault: &dyn SecretVault,
+    http: &reqwest::Client,
+    url: &str,
+    pin: &str,
+    passphrase: &str,
+) -> Result<usize> {
+    let mut uploaded = 0usize;
+    for acc in accounts {
+        let Some(secret) = vault.get_secret(&acc.id)? else {
+            continue;
+        };
+        let payload = PortableBundlePayload {
+            exported_at: Utc::now().timestamp(),
+            accounts: vec![ExportedAccountEntry {
+                summary: (*acc).clone(),
+                secret,
+            }],
+        };
+        let bytes = encrypt_bundle_bytes(&payload, passphrase)?;
+        upload_account_backup(http, url, pin, acc, &bytes).await?;
+        uploaded += 1;
+    }
+    Ok(uploaded)
+}
+
 pub(crate) async fn upload_configured_backup(
     store: &RegistryStore,
     vault: &dyn SecretVault,
@@ -1504,11 +1574,8 @@ pub(crate) async fn upload_configured_backup(
             "backup credentials are not stored (run `asw backup init`)".into(),
         )
     })?;
-    let payload = build_portable_bundle(&reg, vault, None)?;
-    let count = payload.accounts.len();
-    let bytes = encrypt_bundle_bytes(&payload, &creds.passphrase)?;
-    upload_backup(http, url, &creds.pin, &bytes).await?;
-    Ok(count)
+    let accounts = reg.accounts_for(None);
+    upload_accounts_individually(&accounts, vault, http, url, &creds.pin, &creds.passphrase).await
 }
 
 pub(crate) async fn maybe_auto_backup_with(
@@ -1534,13 +1601,19 @@ async fn maybe_auto_backup(ctx: &AppContext) {
     maybe_auto_backup_with(&ctx.store, ctx.vault.as_ref(), &ctx.http).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_backup(
     ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
     action: Option<BackupCmd>,
+    selector: Option<&str>,
     quiet: bool,
     url_override: Option<&str>,
+    pin_override: Option<&str>,
     pin_env: Option<&str>,
+    passphrase_override: Option<&str>,
     passphrase_env: Option<&str>,
+    json_mode: bool,
 ) -> Result<i32> {
     match action {
         Some(BackupCmd::Init {
@@ -1619,6 +1692,68 @@ async fn cmd_backup(
             }
             Ok(0)
         }
+        Some(BackupCmd::List { url, pin, pin_env }) => {
+            let (url, pin) = resolve_url_and_pin(
+                ctx,
+                url.as_deref(),
+                pin.as_deref(),
+                pin_env.as_deref(),
+                true,
+            )?;
+            let mut remotes = list_remote_accounts(&ctx.http, &url, &pin).await?;
+            if let Some(pid) = provider_filter {
+                let want = pid.to_string();
+                remotes.retain(|r| r.provider.as_deref() == Some(want.as_str()));
+            }
+            if json_mode {
+                print_json(&serde_json::json!({
+                    "schema_version": JSON_SCHEMA_VERSION,
+                    "accounts": remotes,
+                }));
+                return Ok(0);
+            }
+            if remotes.is_empty() {
+                println!("No account backups found on {url}");
+                return Ok(0);
+            }
+            println!(
+                "{:<12} {:<26} {:<16} {:<28} Size",
+                "Provider", "Account ID", "Alias", "Email"
+            );
+            println!("{}", "-".repeat(92));
+            for r in remotes {
+                println!(
+                    "{:<12} {:<26} {:<16} {:<28} {}",
+                    r.provider.as_deref().unwrap_or("-"),
+                    truncate(&r.id, 25),
+                    truncate(r.alias.as_deref().unwrap_or("-"), 15),
+                    truncate(r.email.as_deref().unwrap_or("-"), 27),
+                    r.size
+                        .map(|s| format!("{s} B"))
+                        .unwrap_or_else(|| "-".into())
+                );
+            }
+            Ok(0)
+        }
+        Some(BackupCmd::Delete {
+            selector,
+            url,
+            pin,
+            pin_env,
+        }) => {
+            let (url, pin) = resolve_url_and_pin(
+                ctx,
+                url.as_deref(),
+                pin.as_deref(),
+                pin_env.as_deref(),
+                true,
+            )?;
+            let remotes = list_remote_accounts(&ctx.http, &url, &pin).await?;
+            let target = resolve_remote_selector(&remotes, &selector, provider_filter)?;
+            delete_remote_account(&ctx.http, &url, &pin, &target.id).await?;
+            println!("Deleted remote backup for {}", target.id);
+            Ok(0)
+        }
         Some(BackupCmd::Status) => {
             let reg = ctx.store.load()?;
             let has_creds = get_backup_credentials(ctx.vault.as_ref())?.is_some();
@@ -1642,34 +1777,30 @@ async fn cmd_backup(
             Ok(0)
         }
         None => {
+            let (url, pin, passphrase) = resolve_backup_params(
+                ctx,
+                url_override,
+                pin_override,
+                pin_env,
+                passphrase_override,
+                passphrase_env,
+                false,
+            )?;
             let reg = ctx.store.load()?;
-            let url = match url_override.or(reg.settings.backup.url.as_deref()) {
-                Some(u) => validate_backup_url(u)?.to_string(),
-                None => {
-                    return Err(CoreError::InvalidArgument(
-                        "backup URL not configured; run `asw backup init` or pass --url".into(),
-                    ))
-                }
+            let selected: Vec<&AccountSummary> = if let Some(sel) = selector {
+                vec![reg.resolve_selector(sel, provider_filter)?]
+            } else {
+                reg.accounts_for(provider_filter)
             };
-            let stored = get_backup_credentials(ctx.vault.as_ref())?;
-            let pin = match pin_env {
-                Some(var) => resolve_secret_input(Some(var), "Upload PIN: ", false)?,
-                None => match stored.as_ref() {
-                    Some(c) => c.pin.clone(),
-                    None => resolve_secret_input(None, "Upload PIN: ", false)?,
-                },
-            };
-            let passphrase = match passphrase_env {
-                Some(var) => resolve_passphrase(Some(var), false)?,
-                None => match stored {
-                    Some(c) => c.passphrase,
-                    None => resolve_passphrase(None, true)?,
-                },
-            };
-            let payload = build_portable_bundle(&reg, ctx.vault.as_ref(), None)?;
-            let count = payload.accounts.len();
-            let bytes = encrypt_bundle_bytes(&payload, &passphrase)?;
-            upload_backup(&ctx.http, &url, &pin, &bytes).await?;
+            let count = upload_accounts_individually(
+                &selected,
+                ctx.vault.as_ref(),
+                &ctx.http,
+                &url,
+                &pin,
+                &passphrase,
+            )
+            .await?;
             if !quiet {
                 println!("Uploaded encrypted backup ({count} account(s)) to {url}");
             }
@@ -1678,15 +1809,13 @@ async fn cmd_backup(
     }
 }
 
-async fn resolve_backup_params(
+fn resolve_url_and_pin(
     ctx: &AppContext,
     url_override: Option<&str>,
     pin_override: Option<&str>,
     pin_env: Option<&str>,
-    passphrase_override: Option<&str>,
-    passphrase_env: Option<&str>,
     prompt_url_if_missing: bool,
-) -> Result<(String, String, String)> {
+) -> Result<(String, String)> {
     let reg = ctx.store.load()?;
     let url = match url_override.or(reg.settings.backup.url.as_deref()) {
         Some(u) => validate_backup_url(u)?.to_string(),
@@ -1709,6 +1838,26 @@ async fn resolve_backup_params(
             None => resolve_secret_input(None, "Upload PIN: ", false)?,
         },
     };
+    Ok((url, pin))
+}
+
+fn resolve_backup_params(
+    ctx: &AppContext,
+    url_override: Option<&str>,
+    pin_override: Option<&str>,
+    pin_env: Option<&str>,
+    passphrase_override: Option<&str>,
+    passphrase_env: Option<&str>,
+    prompt_url_if_missing: bool,
+) -> Result<(String, String, String)> {
+    let (url, pin) = resolve_url_and_pin(
+        ctx,
+        url_override,
+        pin_override,
+        pin_env,
+        prompt_url_if_missing,
+    )?;
+    let stored = get_backup_credentials(ctx.vault.as_ref())?;
     let passphrase = match (passphrase_override, passphrase_env) {
         (Some(p), _) => p.to_string(),
         (None, Some(var)) => resolve_passphrase(Some(var), false)?,
@@ -1731,8 +1880,62 @@ async fn resolve_backup_params(
     Ok((url, pin, passphrase))
 }
 
+fn resolve_remote_selector<'a>(
+    remotes: &'a [RemoteAccountBackup],
+    selector: &str,
+    provider_filter: Option<ProviderId>,
+) -> Result<&'a RemoteAccountBackup> {
+    let provider_str = provider_filter.map(|p| p.to_string());
+    let pool: Vec<&RemoteAccountBackup> = remotes
+        .iter()
+        .filter(|r| {
+            provider_str
+                .as_deref()
+                .is_none_or(|p| r.provider.as_deref() == Some(p))
+        })
+        .collect();
+
+    let exact: Vec<&RemoteAccountBackup> = pool
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.id == selector
+                || r.alias.as_deref() == Some(selector)
+                || r.email.as_deref() == Some(selector)
+        })
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if exact.len() > 1 {
+        return Err(CoreError::AmbiguousSelector(selector.to_string()));
+    }
+
+    let q_lower = selector.to_ascii_lowercase();
+    let partial: Vec<&RemoteAccountBackup> = pool
+        .into_iter()
+        .filter(|r| {
+            r.alias
+                .as_deref()
+                .is_some_and(|a| a.to_ascii_lowercase().contains(&q_lower))
+                || r.email
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains(&q_lower))
+                || r.id.to_ascii_lowercase().contains(&q_lower)
+        })
+        .collect();
+    match partial.len() {
+        1 => Ok(partial[0]),
+        0 => Err(CoreError::AccountNotFound(selector.to_string())),
+        _ => Err(CoreError::AmbiguousSelector(selector.to_string())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn cmd_restore(
     ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selector: Option<&str>,
     url_override: Option<&str>,
     pin_override: Option<&str>,
     pin_env: Option<&str>,
@@ -1748,12 +1951,37 @@ async fn cmd_restore(
         passphrase_override,
         passphrase_env,
         true,
-    )
-    .await?;
+    )?;
 
-    let raw = download_backup(&ctx.http, &url, &pin).await?;
-    let bundle = decrypt_bundle_bytes(&raw, &passphrase)?;
-    let n = apply_portable_bundle(ctx, bundle)?;
+    let mut total_restored = 0usize;
+    match list_remote_accounts(&ctx.http, &url, &pin).await {
+        Ok(remotes) => {
+            let targets: Vec<&RemoteAccountBackup> = if let Some(sel) = selector {
+                vec![resolve_remote_selector(&remotes, sel, provider_filter)?]
+            } else if let Some(pid) = provider_filter {
+                let want = pid.to_string();
+                remotes
+                    .iter()
+                    .filter(|r| r.provider.as_deref() == Some(want.as_str()))
+                    .collect()
+            } else {
+                remotes.iter().collect()
+            };
+
+            for target in targets {
+                let raw = download_account_backup(&ctx.http, &url, &pin, &target.id).await?;
+                let bundle = decrypt_bundle_bytes(&raw, &passphrase)?;
+                total_restored += apply_portable_bundle(ctx, bundle)?;
+            }
+        }
+        Err(err) if selector.is_none() && err.to_string().contains("404") => {
+            let raw = download_backup(&ctx.http, &url, &pin).await?;
+            let bundle = decrypt_bundle_bytes(&raw, &passphrase)?;
+            total_restored = apply_portable_bundle(ctx, bundle)?;
+        }
+        Err(err) => return Err(err),
+    }
+
     if !no_save {
         set_backup_credentials(ctx.vault.as_ref(), &BackupCredentials { pin, passphrase })?;
         ctx.store.update(|r| {
@@ -1762,13 +1990,15 @@ async fn cmd_restore(
             Ok(())
         })?;
     }
-    println!("Restored {n} account(s) from online backup.");
+    println!("Restored {total_restored} account(s) from online backup.");
     Ok(0)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn cmd_handoff(
     ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    selector: Option<&str>,
     url_override: Option<&str>,
     pin_override: Option<&str>,
     pin_env: Option<&str>,
@@ -1785,27 +2015,27 @@ async fn cmd_handoff(
         passphrase_override,
         passphrase_env,
         true,
-    )
-    .await?;
+    )?;
 
-    if ctx.store.load()?.accounts.is_empty() {
-        let _ = capture_active_accounts(ctx, None, None).await?;
+    if selector.is_none() && ctx.store.load()?.accounts.is_empty() {
+        let _ = capture_active_accounts(ctx, provider_filter, None).await?;
     }
     let reg = ctx.store.load()?;
-    if reg.accounts.is_empty() {
+    let selected: Vec<AccountSummary> = if let Some(sel) = selector {
+        vec![reg.resolve_selector(sel, provider_filter)?.clone()]
+    } else {
+        reg.accounts_for(provider_filter)
+            .into_iter()
+            .cloned()
+            .collect()
+    };
+    if selected.is_empty() {
         return Err(CoreError::InvalidArgument(
             "no accounts registered or active to hand off".into(),
         ));
     }
 
-    let payload = build_portable_bundle(&reg, ctx.vault.as_ref(), None)?;
-    let count = payload.accounts.len();
-    if count == 0 {
-        return Err(CoreError::InvalidArgument(
-            "no account secrets found to hand off".into(),
-        ));
-    }
-
+    let count = selected.len();
     if !yes && io::stdin().is_terminal() {
         let scope = if keep_live {
             "asw accounts"
@@ -1821,36 +2051,69 @@ async fn cmd_handoff(
         }
     }
 
-    // Upload before deleting anything locally so a failed upload never causes data loss.
-    let bytes = encrypt_bundle_bytes(&payload, &passphrase)?;
-    upload_backup(&ctx.http, &url, &pin, &bytes).await?;
+    // Upload per-account bundles before deleting anything locally.
+    let refs: Vec<&AccountSummary> = selected.iter().collect();
+    let uploaded = upload_accounts_individually(
+        &refs,
+        ctx.vault.as_ref(),
+        &ctx.http,
+        &url,
+        &pin,
+        &passphrase,
+    )
+    .await?;
+    if uploaded == 0 {
+        return Err(CoreError::InvalidArgument(
+            "no account secrets found to hand off".into(),
+        ));
+    }
 
-    let ids: Vec<String> = reg.accounts.iter().map(|a| a.id.clone()).collect();
-    for id in &ids {
-        let _ = ctx.vault.delete_secret(id);
-        let sess_dir = ctx.sessions.session_dir_for(id);
+    let ids: Vec<String> = selected.iter().map(|a| a.id.clone()).collect();
+    let mut providers_to_clear = Vec::new();
+    for acc in &selected {
+        let _ = ctx.vault.delete_secret(&acc.id);
+        let sess_dir = ctx.sessions.session_dir_for(&acc.id);
         if sess_dir.exists() {
             let _ = std::fs::remove_dir_all(&sess_dir);
         }
+        if reg.active.get(&acc.provider) == Some(&acc.id)
+            && !providers_to_clear.contains(&acc.provider)
+        {
+            providers_to_clear.push(acc.provider);
+        }
     }
+
+    let full_wipe = selector.is_none() && provider_filter.is_none();
     ctx.store.update(|r| {
-        r.accounts.clear();
-        r.active.clear();
-        r.previous_active.clear();
-        r.directory_mappings.clear();
-        r.settings.backup.auto_upload = false;
+        r.accounts.retain(|a| !ids.contains(&a.id));
+        r.active.retain(|_, id| !ids.contains(id));
+        r.previous_active.retain(|_, id| !ids.contains(id));
+        r.directory_mappings.retain(|_, id| !ids.contains(id));
+        if full_wipe {
+            r.settings.backup.auto_upload = false;
+        }
         Ok(())
     })?;
-    let _ = clean_cache_files(ctx.store.config_dir());
+    if full_wipe {
+        let _ = clean_cache_files(ctx.store.config_dir());
+    }
 
     if !keep_live {
-        for adapter in ctx.adapters.values() {
-            adapter.clear_active().await?;
+        if full_wipe {
+            for adapter in ctx.adapters.values() {
+                adapter.clear_active().await?;
+            }
+        } else {
+            for pid in providers_to_clear {
+                if let Some(adapter) = ctx.adapters.get(&pid) {
+                    adapter.clear_active().await?;
+                }
+            }
         }
     }
 
     println!(
-        "Backed up {count} account(s) to {url} and cleared local credentials. Run `asw restore --url {url}` on your next device."
+        "Backed up {uploaded} account(s) to {url} and cleared local credentials. Run `asw restore --url {url}` on your next device."
     );
     Ok(0)
 }

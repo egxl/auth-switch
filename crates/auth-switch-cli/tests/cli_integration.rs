@@ -330,50 +330,137 @@ async fn antigravity_quota_refresh_persists_the_rotated_token() {
     assert_eq!(live["token"]["refresh_token"], "mock-rotated-refresh");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn cli_backup_init_auto_upload_and_restore() {
+#[derive(Clone)]
+struct StoredRemoteEntry {
+    body: Vec<u8>,
+    provider: Option<String>,
+    alias: Option<String>,
+    email: Option<String>,
+}
+
+async fn mount_per_account_backup_server(
+    pin: &str,
+) -> (
+    wiremock::MockServer,
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, StoredRemoteEntry>>>,
+) {
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use wiremock::{
-        matchers::{header, method, path},
+        matchers::{header, method, path, path_regex},
         Mock, MockServer, Request, Respond, ResponseTemplate,
     };
 
-    struct StoreRespond {
-        slot: Arc<Mutex<Option<Vec<u8>>>>,
+    let store: Arc<Mutex<HashMap<String, StoredRemoteEntry>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let server = MockServer::start().await;
+
+    fn decode_id(req: &Request) -> String {
+        let seg = req
+            .url
+            .path()
+            .strip_prefix("/accounts/")
+            .unwrap_or_default();
+        seg.replace("%3A", ":")
+            .replace("%3a", ":")
+            .replace("%40", "@")
     }
-    impl Respond for StoreRespond {
-        fn respond(&self, request: &Request) -> ResponseTemplate {
-            *self.slot.lock().unwrap() = Some(request.body.clone());
+
+    struct PutAcct(Arc<Mutex<HashMap<String, StoredRemoteEntry>>>);
+    impl Respond for PutAcct {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = decode_id(req);
+            let hdr = |name: &str| {
+                req.headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
+            self.0.lock().unwrap().insert(
+                id,
+                StoredRemoteEntry {
+                    body: req.body.clone(),
+                    provider: hdr("x-account-provider"),
+                    alias: hdr("x-account-alias"),
+                    email: hdr("x-account-email"),
+                },
+            );
             ResponseTemplate::new(200)
         }
     }
 
-    struct LoadRespond {
-        slot: Arc<Mutex<Option<Vec<u8>>>>,
+    struct ListAccts(Arc<Mutex<HashMap<String, StoredRemoteEntry>>>);
+    impl Respond for ListAccts {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let map = self.0.lock().unwrap();
+            let accounts: Vec<serde_json::Value> = map
+                .iter()
+                .map(|(id, e)| {
+                    serde_json::json!({
+                        "id": id,
+                        "provider": e.provider,
+                        "alias": e.alias,
+                        "email": e.email,
+                        "updated_at": 1_700_000_000,
+                        "size": e.body.len()
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "accounts": accounts }))
+        }
     }
-    impl Respond for LoadRespond {
-        fn respond(&self, _request: &Request) -> ResponseTemplate {
-            match self.slot.lock().unwrap().as_ref() {
-                Some(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
+
+    struct GetAcct(Arc<Mutex<HashMap<String, StoredRemoteEntry>>>);
+    impl Respond for GetAcct {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = decode_id(req);
+            match self.0.lock().unwrap().get(&id) {
+                Some(entry) => ResponseTemplate::new(200).set_body_bytes(entry.body.clone()),
                 None => ResponseTemplate::new(404),
             }
         }
     }
 
-    let slot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-    let server = MockServer::start().await;
+    struct DelAcct(Arc<Mutex<HashMap<String, StoredRemoteEntry>>>);
+    impl Respond for DelAcct {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = decode_id(req);
+            self.0.lock().unwrap().remove(&id);
+            ResponseTemplate::new(200)
+        }
+    }
+
     Mock::given(method("PUT"))
-        .and(path("/backup"))
-        .and(header("x-backup-pin", "424242"))
-        .respond_with(StoreRespond { slot: slot.clone() })
+        .and(path_regex("^/accounts/.+"))
+        .and(header("x-backup-pin", pin))
+        .respond_with(PutAcct(store.clone()))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/backup"))
-        .and(header("x-backup-pin", "424242"))
-        .respond_with(LoadRespond { slot: slot.clone() })
+        .and(path("/accounts"))
+        .and(header("x-backup-pin", pin))
+        .respond_with(ListAccts(store.clone()))
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/accounts/.+"))
+        .and(header("x-backup-pin", pin))
+        .respond_with(GetAcct(store.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex("^/accounts/.+"))
+        .and(header("x-backup-pin", pin))
+        .respond_with(DelAcct(store.clone()))
+        .mount(&server)
+        .await;
+
+    (server, store)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_backup_init_auto_upload_and_restore() {
+    let (server, store) = mount_per_account_backup_server("424242").await;
 
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -392,9 +479,9 @@ async fn cli_backup_init_auto_upload_and_restore() {
     )
     .unwrap();
 
-    let url = format!("{}/backup", server.uri());
+    let url = server.uri();
 
-    // 1. Single-command `asw backup init` auto-captures active logins & immediately uploads
+    // 1. Single-command `asw backup init` auto-captures active logins & uploads per-account
     let init_out = Command::new(asw_bin())
         .args([
             "backup",
@@ -429,18 +516,19 @@ async fn cli_backup_init_auto_upload_and_restore() {
         String::from_utf8_lossy(&init_out.stderr)
     );
 
-    let uploaded = slot
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("backup init should have auto-captured and uploaded immediately");
-    let uploaded_text = String::from_utf8(uploaded).unwrap();
-    assert!(uploaded_text.contains("aswb-v1"));
-    assert!(!uploaded_text.contains("at-cl-secret"));
-    assert!(!uploaded_text.contains("rt-cl-secret"));
+    {
+        let map = store.lock().unwrap();
+        let entry = map
+            .get("claude:cl-uuid-bkp")
+            .expect("backup init should upload per-account entry");
+        let uploaded_text = String::from_utf8(entry.body.clone()).unwrap();
+        assert!(uploaded_text.contains("aswb-v1"));
+        assert!(!uploaded_text.contains("at-cl-secret"));
+        assert!(!uploaded_text.contains("rt-cl-secret"));
+    }
 
-    // 2. Subsequent `asw add --alias personal` updates alias and auto-uploads again
-    *slot.lock().unwrap() = None;
+    // 2. Subsequent `asw add --alias personal` updates alias and auto-uploads updated metadata
+    store.lock().unwrap().clear();
     let add_out = Command::new(asw_bin())
         .args(["add", "-p", "claude", "--alias", "personal"])
         .env("AUTH_SWITCH_HOME", &asw_home)
@@ -463,15 +551,32 @@ async fn cli_backup_init_auto_upload_and_restore() {
         "add stderr: {}",
         String::from_utf8_lossy(&add_out.stderr)
     );
-    assert!(
-        slot.lock().unwrap().is_some(),
-        "auto-upload should have pushed updated bundle on `asw add`"
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get("claude:cl-uuid-bkp")
+            .and_then(|e| e.alias.as_deref()),
+        Some("personal")
     );
 
-    // 3. Restore on a clean device config dir (auto-saves backup config for future uploads)
+    // 2b. `asw backup list --json` shows remote accounts
+    let remote_list_out = Command::new(asw_bin())
+        .args(["backup", "list", "--json"])
+        .env("AUTH_SWITCH_HOME", &asw_home)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .output()
+        .unwrap();
+    assert!(remote_list_out.status.success());
+    let remote_parsed: serde_json::Value = serde_json::from_slice(&remote_list_out.stdout).unwrap();
+    assert_eq!(remote_parsed["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(remote_parsed["accounts"][0]["alias"], "personal");
+
+    // 3. Selective restore by alias onto a clean device config dir
     let restore_out = Command::new(asw_bin())
         .args([
             "restore",
+            "personal",
             "--url",
             &url,
             "--pin-env",
@@ -504,7 +609,7 @@ async fn cli_backup_init_auto_upload_and_restore() {
     assert_eq!(parsed["accounts"][0]["email"], "bkp@example.com");
 
     // 4. `asw backup` on restored device works with zero flags
-    *slot.lock().unwrap() = None;
+    store.lock().unwrap().clear();
     let backup_out = Command::new(asw_bin())
         .args(["backup"])
         .env("AUTH_SWITCH_HOME", &asw_home_2)
@@ -516,55 +621,29 @@ async fn cli_backup_init_auto_upload_and_restore() {
         "backup stderr: {}",
         String::from_utf8_lossy(&backup_out.stderr)
     );
-    assert!(slot.lock().unwrap().is_some());
+    assert!(store.lock().unwrap().contains_key("claude:cl-uuid-bkp"));
+
+    // 5. `asw backup delete personal` removes remote entry
+    let del_out = Command::new(asw_bin())
+        .args(["backup", "delete", "personal"])
+        .env("AUTH_SWITCH_HOME", &asw_home_2)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .output()
+        .unwrap();
+    assert!(del_out.status.success());
+    assert!(store.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_handoff_uploads_and_wipes_local_credentials() {
-    use std::sync::{Arc, Mutex};
     use wiremock::{
-        matchers::{header, method, path},
-        Mock, MockServer, Request, Respond, ResponseTemplate,
+        matchers::{method, path_regex},
+        Mock, ResponseTemplate,
     };
 
-    struct StoreRespond {
-        slot: Arc<Mutex<Option<Vec<u8>>>>,
-    }
-    impl Respond for StoreRespond {
-        fn respond(&self, request: &Request) -> ResponseTemplate {
-            *self.slot.lock().unwrap() = Some(request.body.clone());
-            ResponseTemplate::new(200)
-        }
-    }
-
-    struct LoadRespond {
-        slot: Arc<Mutex<Option<Vec<u8>>>>,
-    }
-    impl Respond for LoadRespond {
-        fn respond(&self, _request: &Request) -> ResponseTemplate {
-            match self.slot.lock().unwrap().as_ref() {
-                Some(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
-                None => ResponseTemplate::new(404),
-            }
-        }
-    }
-
-    let slot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-    let server = MockServer::start().await;
+    let (server, store) = mount_per_account_backup_server("998877").await;
     Mock::given(method("PUT"))
-        .and(path("/backup"))
-        .and(header("x-backup-pin", "998877"))
-        .respond_with(StoreRespond { slot: slot.clone() })
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/backup"))
-        .and(header("x-backup-pin", "998877"))
-        .respond_with(LoadRespond { slot: slot.clone() })
-        .mount(&server)
-        .await;
-    Mock::given(method("PUT"))
-        .and(path("/fail"))
+        .and(path_regex("^/fail/.*"))
         .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
@@ -627,12 +706,12 @@ async fn cli_handoff_uploads_and_wipes_local_credentials() {
     assert!(claude_dir.join(".credentials.json").exists());
     assert!(codex_dir.join("auth.json").exists());
 
-    // Successful handoff uploads bundle and wipes local asw + active CLI credentials
+    // Successful handoff uploads each account separately and wipes local asw + active CLI credentials
     let ok_out = Command::new(asw_bin())
         .args([
             "handoff",
             "--url",
-            &format!("{}/backup", server.uri()),
+            &server.uri(),
             "--pin-env",
             "TEST_HO_PIN",
             "--passphrase-env",
@@ -662,7 +741,7 @@ async fn cli_handoff_uploads_and_wipes_local_credentials() {
         "handoff stderr: {}",
         String::from_utf8_lossy(&ok_out.stderr)
     );
-    assert!(slot.lock().unwrap().is_some());
+    assert_eq!(store.lock().unwrap().len(), 2);
     assert!(!claude_dir.join(".credentials.json").exists());
     assert!(!codex_dir.join("auth.json").exists());
     let claude_cfg: serde_json::Value =
@@ -680,12 +759,12 @@ async fn cli_handoff_uploads_and_wipes_local_credentials() {
     let parsed_old: serde_json::Value = serde_json::from_slice(&list_old.stdout).unwrap();
     assert_eq!(parsed_old["accounts"].as_array().unwrap().len(), 0);
 
-    // Restore onto new device
+    // Restore all onto new device
     let restore_out = Command::new(asw_bin())
         .args([
             "restore",
             "--url",
-            &format!("{}/backup", server.uri()),
+            &server.uri(),
             "--pin-env",
             "TEST_HO_PIN",
             "--passphrase-env",

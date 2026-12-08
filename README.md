@@ -28,7 +28,8 @@ asw list                  # View 5h/7d quotas and active accounts
 asw                       # Launch unified interactive TUI
 asw switch -p codex work  # Switch active Codex account
 asw auto                  # Watch and auto-rotate before rate limits
-asw backup init --url <endpoint>  # Configure auto-backup and upload immediately
-asw handoff --url <endpoint>      # Back up online, then wipe local credentials
-asw restore --url <endpoint>      # Restore logins + auto-backup config on a new device
+asw backup init --url <endpoint>  # Configure auto-backup and upload each account
+asw backup list                   # List per-account backups stored on the server
+asw handoff [selector]            # Back up online, then wipe local credentials
+asw restore [selector]            # Restore one or all accounts on a new device
 ```
