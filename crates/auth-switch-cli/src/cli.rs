@@ -7,6 +7,7 @@ use chrono::Utc;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 
+use auth_switch_antigravity::{adapter::AntigravityAdapter, migrate::import_from_agy_auth};
 use auth_switch_claude::adapter::ClaudeAdapter;
 use auth_switch_claude::migrate::import_from_claude_swap;
 use auth_switch_codex::adapter::CodexAdapter;
@@ -20,7 +21,8 @@ use auth_switch_core::autoswitch::{
 use auth_switch_core::error::{CoreError, Result};
 use auth_switch_core::http::build_http_client;
 use auth_switch_core::provider::{
-    LoginOptions, ProviderAdapter, ProviderId, SessionOptions, SwitchOptions,
+    AccountSummary, LoginOptions, ProviderAdapter, ProviderId, SessionOptions, SwitchOptions,
+    UsageSnapshot,
 };
 use auth_switch_core::providers_config::ProvidersConfig;
 use auth_switch_core::registry::{Registry, RegistryStore};
@@ -41,7 +43,7 @@ use crate::tui::run_tui;
 #[command(
     name = "auth-switch",
     version,
-    about = "Unified multi-provider account switcher and quota manager for Claude Code & Codex"
+    about = "Unified multi-provider account switcher and quota manager for Claude Code, Codex, and Antigravity"
 )]
 pub struct Cli {
     #[arg(short = 'p', long = "provider", global = true)]
@@ -192,6 +194,7 @@ pub enum Commands {
 pub enum LegacySource {
     ClaudeSwap,
     CodexAuth,
+    AgyAuth,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -252,7 +255,12 @@ impl AppContext {
         );
         adapters.insert(
             ProviderId::Codex,
-            Arc::new(CodexAdapter::new(http, Arc::clone(&defs))),
+            Arc::new(CodexAdapter::new(http.clone(), Arc::clone(&defs))),
+        );
+
+        adapters.insert(
+            ProviderId::Antigravity,
+            Arc::new(AntigravityAdapter::new(http, Arc::clone(&defs))),
         );
 
         let sessions = SessionManager::new(&config_dir);
@@ -462,6 +470,27 @@ async fn execute(cli: Cli) -> Result<i32> {
     }
 }
 
+pub(crate) async fn fetch_account_usage(
+    vault: &dyn SecretVault,
+    adapter: &dyn ProviderAdapter,
+    account: &AccountSummary,
+    skip_api: bool,
+) -> Result<Option<UsageSnapshot>> {
+    let Some(mut secret) = vault.get_secret(&account.id)? else {
+        return Ok(None);
+    };
+    if account.provider == ProviderId::Antigravity && !skip_api {
+        if let Some(refreshed) = adapter.refresh_secret(account, &secret).await? {
+            vault.set_secret(&account.id, &refreshed)?;
+            secret = refreshed;
+        }
+    }
+    adapter
+        .fetch_usage(account, &secret, skip_api)
+        .await
+        .map(Some)
+}
+
 async fn cmd_list(
     ctx: &AppContext,
     provider_filter: Option<ProviderId>,
@@ -486,12 +515,12 @@ async fn cmd_list(
 
         let mut snap = ctx.usage_store.get(&acc.id)?;
         if ctx.usage_store.reserve(&acc.id, false, now)? {
-            if let Ok(Some(sec)) = ctx.vault.get_secret(&acc.id) {
-                if let Some(adapter) = ctx.adapters.get(&acc.provider) {
-                    if let Ok(fresh) = adapter.fetch_usage(acc, &sec, skip_api).await {
-                        let _ = ctx.usage_store.record(&acc.id, fresh.clone(), now);
-                        snap = Some(fresh);
-                    }
+            if let Some(adapter) = ctx.adapters.get(&acc.provider) {
+                if let Ok(Some(fresh)) =
+                    fetch_account_usage(ctx.vault.as_ref(), adapter.as_ref(), acc, skip_api).await
+                {
+                    let _ = ctx.usage_store.record(&acc.id, fresh.clone(), now);
+                    snap = Some(fresh);
                 }
             }
         }
@@ -507,7 +536,9 @@ async fn cmd_list(
     }
 
     if entries.is_empty() {
-        println!("No accounts registered. Run `asw add` or `asw login -p claude|codex`.");
+        println!(
+            "No accounts registered. Run `asw add` or `asw login -p claude|codex|antigravity`."
+        );
         return Ok(0);
     }
 
@@ -588,7 +619,7 @@ async fn cmd_add(
         }
     }
     if added == 0 {
-        println!("No active Claude Code or Codex logins found to add.");
+        println!("No active Claude Code, Codex, or Antigravity logins found to add.");
     }
     Ok(0)
 }
@@ -607,7 +638,7 @@ async fn cmd_login(
         reg.resolve_selector(sel, None)?.provider
     } else {
         return Err(CoreError::InvalidArgument(
-            "specify `-p claude` or `-p codex` for login".into(),
+            "specify `-p claude`, `-p codex`, or `-p antigravity` for login".into(),
         ));
     };
 
@@ -638,7 +669,9 @@ async fn cmd_switch(
     let reg = ctx.store.load()?;
     let target = if selector.as_deref() == Some("-") {
         let pid = provider_filter.ok_or_else(|| {
-            CoreError::InvalidArgument("specify `-p claude|codex` with `switch -`".into())
+            CoreError::InvalidArgument(
+                "specify `-p claude|codex|antigravity` with `switch -`".into(),
+            )
         })?;
         let prev_id = reg
             .previous_active
@@ -707,6 +740,10 @@ async fn cmd_switch(
         r.set_active(target.provider, target.id.clone());
         Ok(())
     })?;
+
+    if let Some(message) = &effect.message {
+        eprintln!("{message}");
+    }
 
     if json_mode {
         print_json(&JsonSwitchDoc {
@@ -827,11 +864,12 @@ async fn cmd_auto(
             }
             for acc in &accounts {
                 if ctx.usage_store.reserve(&acc.id, false, now)? {
-                    if let Ok(Some(sec)) = ctx.vault.get_secret(&acc.id) {
-                        if let Some(adapter) = ctx.adapters.get(&pid) {
-                            if let Ok(snap) = adapter.fetch_usage(acc, &sec, false).await {
-                                let _ = ctx.usage_store.record(&acc.id, snap, now);
-                            }
+                    if let Some(adapter) = ctx.adapters.get(&pid) {
+                        if let Ok(Some(snap)) =
+                            fetch_account_usage(ctx.vault.as_ref(), adapter.as_ref(), acc, false)
+                                .await
+                        {
+                            let _ = ctx.usage_store.record(&acc.id, snap, now);
                         }
                     }
                 }
@@ -862,9 +900,12 @@ async fn cmd_auto(
                         (ctx.vault.get_secret(to_id)?, ctx.adapters.get(&pid))
                     {
                         let target = reg.resolve_selector(to_id, Some(pid))?;
-                        adapter
+                        let effect = adapter
                             .apply_active(target, &sec, &SwitchOptions::default())
                             .await?;
+                        if let Some(message) = &effect.message {
+                            eprintln!("{message}");
+                        }
                         ctx.store.update(|r| {
                             r.set_active(pid, to_id.clone());
                             Ok(())
@@ -918,6 +959,7 @@ async fn cmd_run(
         let bin = match pid {
             ProviderId::Claude => "claude",
             ProviderId::Codex => "codex",
+            ProviderId::Antigravity => "agy",
         };
         let status = std::process::Command::new(bin).args(&args).status()?;
         return Ok(status.code().unwrap_or(1));
@@ -1179,6 +1221,7 @@ fn cmd_import(
         let caps = match src {
             LegacySource::ClaudeSwap => import_from_claude_swap(path)?,
             LegacySource::CodexAuth => import_from_codex_auth(path, &ctx.defs)?,
+            LegacySource::AgyAuth => import_from_agy_auth(path, &ctx.defs)?,
         };
         let n = caps.len();
         for cap in caps {

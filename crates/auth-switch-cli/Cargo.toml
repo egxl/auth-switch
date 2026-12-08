@@ -14,6 +14,7 @@ path = "src/bin/asw.rs"
 
 [dependencies]
 anyhow.workspace = true
+auth-switch-antigravity = { path = "../auth-switch-antigravity" }
 auth-switch-claude = { path = "../auth-switch-claude" }
 auth-switch-codex = { path = "../auth-switch-codex" }
 auth-switch-core = { path = "../auth-switch-core" }

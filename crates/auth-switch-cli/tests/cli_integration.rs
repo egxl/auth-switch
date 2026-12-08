@@ -120,3 +120,196 @@ fn cli_add_list_switch_export_import_isolated_home() {
         String::from_utf8_lossy(&imp_out.stderr)
     );
 }
+
+#[test]
+fn antigravity_capture_list_switch_and_rollback_are_isolated() {
+    use serde_json::{json, Value};
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let asw_home = temp.path().join("asw");
+    let token_path = temp.path().join("antigravity-oauth-token");
+    let settings_path = temp.path().join("settings.json");
+    let installation_path = temp.path().join("installation_id");
+    let id = "12345678-1234-4abc-89ab-123456789abc";
+    let other_id = "87654321-1234-4abc-89ab-123456789abc";
+    let work = json!({
+        "token":{"access_token":"synthetic-work-access","refresh_token":"synthetic-work-refresh"},
+        "auth_method":"gcp","project_id":"work-project","region":"us-central1",
+        "id_token_email":"work@example.test", "future_property":true
+    });
+    fs::write(&token_path, work.to_string()).unwrap();
+    fs::write(&installation_path, id).unwrap();
+    fs::write(&settings_path, r#"{"theme":"dark","gcp":{"other":true}}"#).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(asw_bin())
+            .args(args)
+            .env("AUTH_SWITCH_HOME", &asw_home)
+            .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+            .env("AGY_AUTH_STORAGE", "file")
+            .env("AGY_AUTH_AGY_TOKEN_FILE", &token_path)
+            .env("AGY_AUTH_AGY_SETTINGS_FILE", &settings_path)
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path())
+            .output()
+            .unwrap()
+    };
+    let success = |args: &[&str]| {
+        let result = run(args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    };
+    success(&["add", "-p", "antigravity", "--alias", "work"]);
+    let personal = json!({"token":{"access_token":"synthetic-personal-access"}});
+    fs::write(&token_path, personal.to_string()).unwrap();
+    fs::write(&installation_path, other_id).unwrap();
+    success(&["add", "-p", "agy", "--alias", "personal"]);
+    let list = success(&["list", "--json", "--skip-api"]);
+    let result: Value = serde_json::from_slice(&list).unwrap();
+    let accounts = result["accounts"].as_array().unwrap();
+    let account = accounts
+        .iter()
+        .find(|account| account["alias"] == "work")
+        .unwrap();
+    assert_eq!(account["provider"], "antigravity");
+    assert_eq!(account["plan"], "PayGo");
+
+    success(&["switch", "-p", "antigravity", "work"]);
+    let restored: Value = serde_json::from_slice(&fs::read(&token_path).unwrap()).unwrap();
+    assert_eq!(restored["token"]["access_token"], "synthetic-work-access");
+    assert_eq!(restored["future_property"], true);
+    assert_eq!(fs::read_to_string(&installation_path).unwrap(), id);
+    let expected_settings = json!({"theme":"dark","gcp":{"project":"work-project","location":"us-central1","other":true}});
+    let settings: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(settings, expected_settings);
+
+    fs::remove_file(&token_path).unwrap();
+    fs::create_dir(&token_path).unwrap();
+    assert!(!run(&["switch", "-p", "antigravity", "personal"])
+        .status
+        .success());
+    assert_eq!(fs::read_to_string(&installation_path).unwrap(), id);
+    let settings: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(settings, expected_settings);
+    fs::remove_dir(&token_path).unwrap();
+
+    success(&["switch", "-p", "antigravity", "personal"]);
+    assert_eq!(fs::read_to_string(&installation_path).unwrap(), other_id);
+    let settings: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(settings, json!({"theme":"dark"}));
+    let registry = fs::read_to_string(asw_home.join("registry.json")).unwrap();
+    assert!(!registry.contains("synthetic-work-"));
+    assert!(!registry.contains("synthetic-personal-"));
+    assert!(!registry.contains(id));
+
+    let legacy = temp.path().join("agy-auth");
+    fs::create_dir_all(legacy.join("accounts")).unwrap();
+    fs::write(
+        legacy.join("registry.json"),
+        br#"{"version":1,"accounts":[{"id":"legacy-1","alias":"legacy"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        legacy.join("accounts/legacy-1.json"),
+        br#"{"token":{"access_token":"synthetic-legacy-access"}}"#,
+    )
+    .unwrap();
+    success(&["import", legacy.to_str().unwrap(), "--from", "agy-auth"]);
+    let list: Value =
+        serde_json::from_slice(&success(&["list", "-p", "agy", "--json", "--skip-api"])).unwrap();
+    assert!(list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|account| account["alias"] == "legacy"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_quota_refresh_persists_the_rotated_token() {
+    use serde_json::json;
+    use std::fs;
+    use wiremock::{
+        matchers::{header, method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "mock-refreshed-access", "refresh_token": "mock-rotated-refresh",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/usage:loadCodeAssist"))
+        .and(header("authorization", "Bearer mock-refreshed-access"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"paidTier":{"id":"g1-pro-tier"}})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/usage:retrieveUserQuotaSummary"))
+        .and(header("authorization", "Bearer mock-refreshed-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"groups":[]})))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("home");
+    let agy = profile.join(".gemini/antigravity-cli");
+    let config = temp.path().join("asw");
+    fs::create_dir_all(&agy).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(agy.join("antigravity-oauth-token"), br#"{"token":{"access_token":"mock-expired","refresh_token":"mock-refresh","expiry":"2000-01-01T00:00:00Z"}}"#).unwrap();
+    fs::write(
+        config.join("providers.toml"),
+        format!(
+            "[antigravity]\noauth_token_url = \"{0}/token\"\nusage_endpoint = \"{0}/usage\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let result = Command::new(asw_bin())
+            .args(args)
+            .env("AUTH_SWITCH_HOME", &config)
+            .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+            .env("AGY_AUTH_STORAGE", "file")
+            .env_remove("AGY_AUTH_AGY_TOKEN_FILE")
+            .env("AGY_AUTH_AGY_SETTINGS_FILE", agy.join("settings.json"))
+            .env("AGY_AUTH_CLIENT_ID", "mock-client")
+            .env("AGY_AUTH_CLIENT_SECRET", "mock-secret")
+            .env("HOME", &profile)
+            .env("USERPROFILE", &profile)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout)
+    };
+    let _ = run(&["add", "-p", "agy", "--alias", "expired"]);
+    for _ in 0..2 {
+        let list = run(&["list", "-p", "agy", "--json"]).unwrap();
+        assert_eq!(list["accounts"][0]["plan"], "Pro");
+        fs::remove_file(config.join("cache/usage.json")).unwrap();
+    }
+    let _ = run(&["switch", "-p", "agy", "expired"]);
+    let live: serde_json::Value =
+        serde_json::from_slice(&fs::read(agy.join("antigravity-oauth-token")).unwrap()).unwrap();
+    assert_eq!(live["token"]["refresh_token"], "mock-rotated-refresh");
+}

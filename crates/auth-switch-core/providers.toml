@@ -33,3 +33,30 @@ edu_pro = "edu_pro"
 sci = "sci"
 sci_plus = "sci_plus"
 promax = "promax"
+
+[antigravity]
+oauth_auth_url = "https://accounts.google.com/o/oauth2/auth"
+oauth_token_url = "https://oauth2.googleapis.com/token"
+oauth_redirect_uri = "https://antigravity.google/oauth-callback"
+consumer_scopes = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode openid"
+gcp_scopes = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs openid"
+usage_endpoint = "https://daily-cloudcode-pa.googleapis.com/v1internal"
+fallback_project_id = "default-cli-project"
+user_agent_prefix = "antigravity/cli/1.4.5"
+keyring_service = "gemini"
+keyring_user = "antigravity"
+client_id_hash = "bf00c418024ba6bf606ccdc37120976e41bc429dd1d46ecf16a729aa532626ea"
+client_secret_hashes = [
+  "1d2f041093fd95aa8995a038c711d50a7960da09a505381c09a745d6ad0ecc60",
+  "23d89fc5fbce73ed5b9e0cf0ca786bd0eb1bcdff8f65d03dc022d299ad2234b6",
+]
+gcp_client_id_hash = "69dee430c4e956f6b672b99a846566d6a86814999fc3b3b050697c0d65ea80c3"
+gcp_client_secret_hashes = [
+  "a2ddedc84850a9c48b7e01d61700848083bf0e10fb8d6c99c496803e8b48ced0",
+]
+
+[antigravity.tier_labels]
+free-tier = "Free"
+standard-tier = "Standard"
+g1-pro-tier = "Pro"
+g1-ultra-tier = "Ultra"

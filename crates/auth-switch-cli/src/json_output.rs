@@ -74,7 +74,10 @@ pub fn make_account_entry(
         email: acc.email.clone(),
         alias: acc.alias.clone(),
         account_name: acc.account_name.clone(),
-        plan: acc.plan.clone(),
+        plan: usage
+            .as_ref()
+            .and_then(|snapshot| snapshot.plan_override.clone())
+            .or_else(|| acc.plan.clone()),
         auth_mode: acc.auth_mode.to_string(),
         priority: acc.priority,
         threshold_override: acc.threshold_override,

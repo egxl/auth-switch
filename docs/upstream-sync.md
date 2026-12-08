@@ -18,3 +18,7 @@
    powershell -File .\scripts\sync-upstream.ps1 -MarkSyncedRepo claude-swap -MarkSyncedSha <new_sha>
    cargo test --workspace
    ```
+
+## Antigravity CLI
+
+Antigravity CLI tracks [`fikrilal/agy-auth` v0.5.3](https://github.com/fikrilal/agy-auth/releases/tag/v0.5.3) at `c3aefae1ca1deee060100e4c369f7f09d261c74a`. Its file, OAuth, and quota mappings are in the `agy-auth` section of `upstream/sources.toml`.

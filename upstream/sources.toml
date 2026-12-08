@@ -26,3 +26,20 @@ target_crate = "crates/auth-switch-codex"
 "src/workflows/codex_daemon.zig" = ["crates/auth-switch-codex/src/daemon.rs"]
 "docs/schema.md" = ["crates/auth-switch-codex/src/auth_json.rs", "crates/auth-switch-codex/src/import_export.rs"]
 "docs/json-api.md" = ["crates/auth-switch-cli/src/json_output.rs"]
+
+[agy-auth]
+repo = "fikrilal/agy-auth"
+branch = "main"
+release_tag = "v0.5.3"
+synced_sha = "c3aefae1ca1deee060100e4c369f7f09d261c74a"
+target_crate = "crates/auth-switch-antigravity"
+
+[agy-auth.map]
+"internal/agy/storage.go" = ["crates/auth-switch-antigravity/src/storage.rs"]
+"internal/agy/token.go" = ["crates/auth-switch-antigravity/src/token.rs"]
+"internal/agy/settings.go" = ["crates/auth-switch-antigravity/src/settings.rs"]
+"internal/agy/installation.go" = ["crates/auth-switch-antigravity/src/installation.rs"]
+"internal/agy/snapshot.go" = ["crates/auth-switch-antigravity/src/migrate.rs"]
+"internal/oauth/oauth.go" = ["crates/auth-switch-antigravity/src/oauth.rs", "crates/auth-switch-core/providers.toml"]
+"internal/usage/usage.go" = ["crates/auth-switch-antigravity/src/usage.rs", "crates/auth-switch-core/providers.toml"]
+"internal/usage/groups.go" = ["crates/auth-switch-antigravity/src/usage.rs"]
