@@ -212,6 +212,7 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "ratatui",
+ "reqwest",
  "rpassword",
  "serde",
  "serde_json",

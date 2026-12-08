@@ -18,6 +18,7 @@ use auth_switch_core::autoswitch::{
     evaluate_provider, AccountCandidate, AutoSwitchConfig, AutoSwitchDecision, AutoSwitchState,
     AutoSwitchStrategy,
 };
+use auth_switch_core::backup::{download_backup, upload_backup, validate_backup_url};
 use auth_switch_core::error::{CoreError, Result};
 use auth_switch_core::http::build_http_client;
 use auth_switch_core::provider::{
@@ -29,8 +30,9 @@ use auth_switch_core::registry::{Registry, RegistryStore};
 use auth_switch_core::session::SessionManager;
 use auth_switch_core::usage_store::UsageStore;
 use auth_switch_core::vault::{
-    export_bundle, import_bundle, write_private_file, ExportedAccountEntry, HybridVault,
-    PortableBundlePayload, SecretVault,
+    decrypt_bundle_bytes, delete_backup_credentials, encrypt_bundle_bytes, export_bundle,
+    get_backup_credentials, import_bundle, set_backup_credentials, write_private_file,
+    BackupCredentials, ExportedAccountEntry, HybridVault, PortableBundlePayload, SecretVault,
 };
 
 use crate::json_output::{
@@ -179,6 +181,35 @@ pub enum Commands {
         #[arg(long = "passphrase-env")]
         passphrase_env: Option<String>,
     },
+    /// Manage or upload encrypted online backups protected by a PIN
+    #[command(args_conflicts_with_subcommands = true)]
+    Backup {
+        #[command(subcommand)]
+        action: Option<BackupCmd>,
+        #[arg(long)]
+        quiet: bool,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long = "pin-env")]
+        pin_env: Option<String>,
+        #[arg(long = "passphrase-env")]
+        passphrase_env: Option<String>,
+    },
+    /// Download and restore accounts from an encrypted online backup
+    Restore {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
+        #[arg(long = "pin-env")]
+        pin_env: Option<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "passphrase-env")]
+        passphrase_env: Option<String>,
+        #[arg(long = "no-save")]
+        no_save: bool,
+    },
     /// Manage configuration settings and providers.toml overrides
     Config {
         #[command(subcommand)]
@@ -212,6 +243,34 @@ pub enum AliasCmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum BackupCmd {
+    /// Configure backup endpoint URL, upload PIN, encryption passphrase, and auto-upload
+    Init {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
+        #[arg(long = "pin-env")]
+        pin_env: Option<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "passphrase-env")]
+        passphrase_env: Option<String>,
+        #[arg(long = "auto-upload", default_value_t = true, action = clap::ArgAction::Set)]
+        auto_upload: bool,
+        #[arg(long = "no-upload")]
+        no_upload: bool,
+    },
+    /// Show online backup configuration and credential status
+    Status,
+    /// Disable automatic upload and optionally clear stored backup credentials
+    Disable {
+        #[arg(long = "clear-credentials")]
+        clear_credentials: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ConfigCmd {
     Get {
         key: String,
@@ -232,6 +291,7 @@ pub struct AppContext {
     pub defs: Arc<ProvidersConfig>,
     pub adapters: HashMap<ProviderId, Arc<dyn ProviderAdapter>>,
     pub sessions: SessionManager,
+    pub http: reqwest::Client,
 }
 
 impl AppContext {
@@ -260,7 +320,7 @@ impl AppContext {
 
         adapters.insert(
             ProviderId::Antigravity,
-            Arc::new(AntigravityAdapter::new(http, Arc::clone(&defs))),
+            Arc::new(AntigravityAdapter::new(http.clone(), Arc::clone(&defs))),
         );
 
         let sessions = SessionManager::new(&config_dir);
@@ -272,6 +332,7 @@ impl AppContext {
             defs,
             adapters,
             sessions,
+            http,
         })
     }
 }
@@ -318,6 +379,7 @@ async fn execute(cli: Cli) -> Result<i32> {
                 ctx.vault,
                 ctx.usage_store,
                 ctx.adapters,
+                ctx.http,
                 provider_filter,
             )
             .await?;
@@ -335,6 +397,7 @@ async fn execute(cli: Cli) -> Result<i32> {
                     ctx.vault,
                     ctx.usage_store,
                     ctx.adapters,
+                    ctx.http,
                     provider_filter,
                 )
                 .await?;
@@ -364,7 +427,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             .await
         }
         Some(Commands::Remove { selectors, all }) => {
-            cmd_remove(&ctx, provider_filter, selectors, all, cli.json)
+            cmd_remove(&ctx, provider_filter, selectors, all, cli.json).await
         }
         Some(Commands::Auto {
             threshold,
@@ -453,7 +516,41 @@ async fn execute(cli: Cli) -> Result<i32> {
             cpa,
             alias,
             passphrase_env,
-        }) => cmd_import(&ctx, &path, from, cpa, alias, passphrase_env.as_deref()),
+        }) => cmd_import(&ctx, &path, from, cpa, alias, passphrase_env.as_deref()).await,
+        Some(Commands::Backup {
+            action,
+            quiet,
+            url,
+            pin_env,
+            passphrase_env,
+        }) => {
+            cmd_backup(
+                &ctx,
+                action,
+                quiet,
+                url.as_deref(),
+                pin_env.as_deref(),
+                passphrase_env.as_deref(),
+            )
+            .await
+        }
+        Some(Commands::Restore {
+            url,
+            pin,
+            pin_env,
+            passphrase,
+            passphrase_env,
+            no_save,
+        }) => cmd_restore(
+            &ctx,
+            url.as_deref(),
+            pin.as_deref(),
+            pin_env.as_deref(),
+            passphrase.as_deref(),
+            passphrase_env.as_deref(),
+            no_save,
+        )
+        .await,
         Some(Commands::Config { action }) => cmd_config(&ctx, action),
         Some(Commands::Clean) => cmd_clean(&ctx),
         Some(Commands::Completion { shell }) => {
@@ -470,25 +567,33 @@ async fn execute(cli: Cli) -> Result<i32> {
     }
 }
 
+pub(crate) struct FetchUsageOutcome {
+    pub snapshot: UsageSnapshot,
+    pub secret_refreshed: bool,
+}
+
 pub(crate) async fn fetch_account_usage(
     vault: &dyn SecretVault,
     adapter: &dyn ProviderAdapter,
     account: &AccountSummary,
     skip_api: bool,
-) -> Result<Option<UsageSnapshot>> {
+) -> Result<Option<FetchUsageOutcome>> {
     let Some(mut secret) = vault.get_secret(&account.id)? else {
         return Ok(None);
     };
+    let mut secret_refreshed = false;
     if account.provider == ProviderId::Antigravity && !skip_api {
         if let Some(refreshed) = adapter.refresh_secret(account, &secret).await? {
             vault.set_secret(&account.id, &refreshed)?;
             secret = refreshed;
+            secret_refreshed = true;
         }
     }
-    adapter
-        .fetch_usage(account, &secret, skip_api)
-        .await
-        .map(Some)
+    let snapshot = adapter.fetch_usage(account, &secret, skip_api).await?;
+    Ok(Some(FetchUsageOutcome {
+        snapshot,
+        secret_refreshed,
+    }))
 }
 
 async fn cmd_list(
@@ -502,6 +607,7 @@ async fn cmd_list(
     let now = Utc::now().timestamp();
     let mut entries = Vec::new();
     let mut idx = 0usize;
+    let mut any_secret_refreshed = false;
 
     for acc in reg.accounts_for(provider_filter) {
         let is_active = reg
@@ -516,15 +622,22 @@ async fn cmd_list(
         let mut snap = ctx.usage_store.get(&acc.id)?;
         if ctx.usage_store.reserve(&acc.id, false, now)? {
             if let Some(adapter) = ctx.adapters.get(&acc.provider) {
-                if let Ok(Some(fresh)) =
+                if let Ok(Some(outcome)) =
                     fetch_account_usage(ctx.vault.as_ref(), adapter.as_ref(), acc, skip_api).await
                 {
-                    let _ = ctx.usage_store.record(&acc.id, fresh.clone(), now);
-                    snap = Some(fresh);
+                    if outcome.secret_refreshed {
+                        any_secret_refreshed = true;
+                    }
+                    let _ = ctx.usage_store.record(&acc.id, outcome.snapshot.clone(), now);
+                    snap = Some(outcome.snapshot);
                 }
             }
         }
         entries.push(make_account_entry(idx, acc, is_active, snap));
+    }
+
+    if any_secret_refreshed {
+        maybe_auto_backup(ctx).await;
     }
 
     if json_mode {
@@ -589,11 +702,11 @@ async fn cmd_list(
     Ok(0)
 }
 
-async fn cmd_add(
+async fn capture_active_accounts(
     ctx: &AppContext,
     provider_filter: Option<ProviderId>,
     alias: Option<String>,
-) -> Result<i32> {
+) -> Result<usize> {
     let targets: Vec<ProviderId> = match provider_filter {
         Some(p) => vec![p],
         None => ProviderId::all().to_vec(),
@@ -618,8 +731,19 @@ async fn cmd_add(
             added += 1;
         }
     }
+    Ok(added)
+}
+
+async fn cmd_add(
+    ctx: &AppContext,
+    provider_filter: Option<ProviderId>,
+    alias: Option<String>,
+) -> Result<i32> {
+    let added = capture_active_accounts(ctx, provider_filter, alias).await?;
     if added == 0 {
         println!("No active Claude Code, Codex, or Antigravity logins found to add.");
+    } else {
+        maybe_auto_backup(ctx).await;
     }
     Ok(0)
 }
@@ -655,6 +779,7 @@ async fn cmd_login(
         Ok(())
     })?;
     println!("Logged in and saved {} account: {id}", pid.display_name());
+    maybe_auto_backup(ctx).await;
     Ok(0)
 }
 
@@ -745,6 +870,8 @@ async fn cmd_switch(
         eprintln!("{message}");
     }
 
+    maybe_auto_backup(ctx).await;
+
     if json_mode {
         print_json(&JsonSwitchDoc {
             schema_version: JSON_SCHEMA_VERSION,
@@ -769,7 +896,7 @@ async fn cmd_switch(
     Ok(0)
 }
 
-fn cmd_remove(
+async fn cmd_remove(
     ctx: &AppContext,
     provider_filter: Option<ProviderId>,
     selectors: Vec<String>,
@@ -806,13 +933,17 @@ fn cmd_remove(
         Ok(())
     })?;
 
+    let removed_count = to_remove.len();
     if json_mode {
         print_json(&JsonRemoveDoc {
             schema_version: JSON_SCHEMA_VERSION,
             removed_ids: to_remove,
         });
     } else {
-        println!("Removed {} account(s).", to_remove.len());
+        println!("Removed {removed_count} account(s).");
+    }
+    if removed_count > 0 {
+        maybe_auto_backup(ctx).await;
     }
     Ok(0)
 }
@@ -857,6 +988,7 @@ async fn cmd_auto(
         };
 
         let mut exit_code = 2;
+        let mut should_backup = false;
         for &pid in &providers {
             let accounts = reg.accounts_for(Some(pid));
             if accounts.is_empty() {
@@ -865,11 +997,14 @@ async fn cmd_auto(
             for acc in &accounts {
                 if ctx.usage_store.reserve(&acc.id, false, now)? {
                     if let Some(adapter) = ctx.adapters.get(&pid) {
-                        if let Ok(Some(snap)) =
+                        if let Ok(Some(outcome)) =
                             fetch_account_usage(ctx.vault.as_ref(), adapter.as_ref(), acc, false)
                                 .await
                         {
-                            let _ = ctx.usage_store.record(&acc.id, snap, now);
+                            if outcome.secret_refreshed {
+                                should_backup = true;
+                            }
+                            let _ = ctx.usage_store.record(&acc.id, outcome.snapshot, now);
                         }
                     }
                 }
@@ -911,6 +1046,7 @@ async fn cmd_auto(
                             Ok(())
                         })?;
                         state.last_switch_at.insert(pid, now);
+                        should_backup = true;
                     }
                 }
             } else if matches!(decision, AutoSwitchDecision::Blocked { .. }) && exit_code != 0 {
@@ -922,6 +1058,10 @@ async fn cmd_auto(
             } else {
                 eprintln!("[auto:{pid}] {decision:?}");
             }
+        }
+
+        if should_backup {
+            maybe_auto_backup(ctx).await;
         }
 
         if once {
@@ -1173,19 +1313,7 @@ fn cmd_export(
         return Ok(0);
     }
 
-    let mut entries = Vec::new();
-    for acc in accounts {
-        if let Some(sec) = ctx.vault.get_secret(&acc.id)? {
-            entries.push(ExportedAccountEntry {
-                summary: acc.clone(),
-                secret: sec,
-            });
-        }
-    }
-    let payload = PortableBundlePayload {
-        exported_at: Utc::now().timestamp(),
-        accounts: entries,
-    };
+    let payload = build_portable_bundle(&reg, ctx.vault.as_ref(), provider_filter)?;
 
     if raw {
         if !i_understand_plaintext {
@@ -1209,7 +1337,7 @@ fn cmd_export(
     Ok(0)
 }
 
-fn cmd_import(
+async fn cmd_import(
     ctx: &AppContext,
     path: &Path,
     from: Option<LegacySource>,
@@ -1232,6 +1360,9 @@ fn cmd_import(
             })?;
         }
         println!("Migrated {n} account(s).");
+        if n > 0 {
+            maybe_auto_backup(ctx).await;
+        }
         return Ok(0);
     }
 
@@ -1247,6 +1378,7 @@ fn cmd_import(
             Ok(())
         })?;
         println!("Imported CPA account: {id}");
+        maybe_auto_backup(ctx).await;
         return Ok(0);
     }
 
@@ -1266,11 +1398,43 @@ fn cmd_import(
             })?;
         }
         println!("Imported {n} Codex auth file(s).");
+        if n > 0 {
+            maybe_auto_backup(ctx).await;
+        }
         return Ok(0);
     }
 
     let pass = resolve_passphrase(passphrase_env, false)?;
     let bundle = import_bundle(path, &pass)?;
+    let n = apply_portable_bundle(ctx, bundle)?;
+    println!("Imported {n} account(s) from encrypted bundle.");
+    if n > 0 {
+        maybe_auto_backup(ctx).await;
+    }
+    Ok(0)
+}
+
+fn build_portable_bundle(
+    reg: &Registry,
+    vault: &dyn SecretVault,
+    provider_filter: Option<ProviderId>,
+) -> Result<PortableBundlePayload> {
+    let mut entries = Vec::new();
+    for acc in reg.accounts_for(provider_filter) {
+        if let Some(sec) = vault.get_secret(&acc.id)? {
+            entries.push(ExportedAccountEntry {
+                summary: acc.clone(),
+                secret: sec,
+            });
+        }
+    }
+    Ok(PortableBundlePayload {
+        exported_at: Utc::now().timestamp(),
+        accounts: entries,
+    })
+}
+
+fn apply_portable_bundle(ctx: &AppContext, bundle: PortableBundlePayload) -> Result<usize> {
     let n = bundle.accounts.len();
     for entry in bundle.accounts {
         ctx.vault.set_secret(&entry.summary.id, &entry.secret)?;
@@ -1279,7 +1443,259 @@ fn cmd_import(
             Ok(())
         })?;
     }
-    println!("Imported {n} account(s) from encrypted bundle.");
+    Ok(n)
+}
+
+pub(crate) async fn upload_configured_backup(
+    store: &RegistryStore,
+    vault: &dyn SecretVault,
+    http: &reqwest::Client,
+) -> Result<usize> {
+    let reg = store.load()?;
+    let url = reg
+        .settings
+        .backup
+        .url
+        .as_deref()
+        .ok_or_else(|| CoreError::InvalidArgument("backup URL is not configured (run `asw backup init`)".into()))?;
+    let creds = get_backup_credentials(vault)?.ok_or_else(|| {
+        CoreError::InvalidArgument(
+            "backup credentials are not stored (run `asw backup init`)".into(),
+        )
+    })?;
+    let payload = build_portable_bundle(&reg, vault, None)?;
+    let count = payload.accounts.len();
+    let bytes = encrypt_bundle_bytes(&payload, &creds.passphrase)?;
+    upload_backup(http, url, &creds.pin, &bytes).await?;
+    Ok(count)
+}
+
+pub(crate) async fn maybe_auto_backup_with(
+    store: &RegistryStore,
+    vault: &dyn SecretVault,
+    http: &reqwest::Client,
+) {
+    let Ok(reg) = store.load() else {
+        return;
+    };
+    if !reg.settings.backup.auto_upload || reg.settings.backup.url.is_none() {
+        return;
+    }
+    if !matches!(get_backup_credentials(vault), Ok(Some(_))) {
+        return;
+    }
+    if let Err(err) = upload_configured_backup(store, vault, http).await {
+        eprintln!("Warning: auto-backup failed: {err}");
+    }
+}
+
+async fn maybe_auto_backup(ctx: &AppContext) {
+    maybe_auto_backup_with(&ctx.store, ctx.vault.as_ref(), &ctx.http).await;
+}
+
+async fn cmd_backup(
+    ctx: &AppContext,
+    action: Option<BackupCmd>,
+    quiet: bool,
+    url_override: Option<&str>,
+    pin_env: Option<&str>,
+    passphrase_env: Option<&str>,
+) -> Result<i32> {
+    match action {
+        Some(BackupCmd::Init {
+            url,
+            pin,
+            pin_env,
+            passphrase,
+            passphrase_env,
+            auto_upload,
+            no_upload,
+        }) => {
+            let resolved_url = match url {
+                Some(u) => validate_backup_url(&u)?.to_string(),
+                None => {
+                    let raw = prompt_line("Backup endpoint URL: ")?;
+                    validate_backup_url(&raw)?.to_string()
+                }
+            };
+            let resolved_pin = match pin {
+                Some(p) => p,
+                None => resolve_secret_input(pin_env.as_deref(), "Upload PIN: ", false)?,
+            };
+            let resolved_passphrase = match (passphrase, passphrase_env) {
+                (Some(p), _) => p,
+                (None, Some(var)) => resolve_passphrase(Some(&var), false)?,
+                (None, None) => {
+                    let raw = resolve_secret_input(
+                        None,
+                        "Encryption passphrase (Enter to reuse PIN): ",
+                        false,
+                    )?;
+                    if raw.is_empty() {
+                        resolved_pin.clone()
+                    } else {
+                        let confirm = resolve_secret_input(None, "Confirm passphrase: ", false)?;
+                        if raw != confirm {
+                            return Err(CoreError::InvalidArgument(
+                                "passphrases do not match".into(),
+                            ));
+                        }
+                        raw
+                    }
+                }
+            };
+            set_backup_credentials(
+                ctx.vault.as_ref(),
+                &BackupCredentials {
+                    pin: resolved_pin,
+                    passphrase: resolved_passphrase,
+                },
+            )?;
+            ctx.store.update(|r| {
+                r.settings.backup.url = Some(resolved_url.clone());
+                r.settings.backup.auto_upload = auto_upload;
+                Ok(())
+            })?;
+            println!(
+                "Configured online backup -> {resolved_url} (auto-upload: {})",
+                if auto_upload { "enabled" } else { "disabled" }
+            );
+            if ctx.store.load()?.accounts.is_empty() {
+                let captured = capture_active_accounts(ctx, None, None).await?;
+                if captured == 0 {
+                    println!("No active logins found yet; run `asw add` or `asw login` when ready.");
+                }
+            }
+            if !no_upload {
+                let reg = ctx.store.load()?;
+                if !reg.accounts.is_empty() {
+                    let count =
+                        upload_configured_backup(&ctx.store, ctx.vault.as_ref(), &ctx.http).await?;
+                    println!("Uploaded encrypted backup ({count} account(s)) to {resolved_url}");
+                }
+            }
+            Ok(0)
+        }
+        Some(BackupCmd::Status) => {
+            let reg = ctx.store.load()?;
+            let has_creds = get_backup_credentials(ctx.vault.as_ref())?.is_some();
+            println!(
+                "URL: {}\nAuto-upload: {}\nCredentials stored: {}",
+                reg.settings.backup.url.as_deref().unwrap_or("<not set>"),
+                reg.settings.backup.auto_upload,
+                has_creds
+            );
+            Ok(0)
+        }
+        Some(BackupCmd::Disable { clear_credentials }) => {
+            ctx.store.update(|r| {
+                r.settings.backup.auto_upload = false;
+                Ok(())
+            })?;
+            if clear_credentials {
+                delete_backup_credentials(ctx.vault.as_ref())?;
+            }
+            println!("Disabled automatic online backup.");
+            Ok(0)
+        }
+        None => {
+            let reg = ctx.store.load()?;
+            let url = match url_override.or(reg.settings.backup.url.as_deref()) {
+                Some(u) => validate_backup_url(u)?.to_string(),
+                None => {
+                    return Err(CoreError::InvalidArgument(
+                        "backup URL not configured; run `asw backup init` or pass --url".into(),
+                    ))
+                }
+            };
+            let stored = get_backup_credentials(ctx.vault.as_ref())?;
+            let pin = match pin_env {
+                Some(var) => resolve_secret_input(Some(var), "Upload PIN: ", false)?,
+                None => match stored.as_ref() {
+                    Some(c) => c.pin.clone(),
+                    None => resolve_secret_input(None, "Upload PIN: ", false)?,
+                },
+            };
+            let passphrase = match passphrase_env {
+                Some(var) => resolve_passphrase(Some(var), false)?,
+                None => match stored {
+                    Some(c) => c.passphrase,
+                    None => resolve_passphrase(None, true)?,
+                },
+            };
+            let payload = build_portable_bundle(&reg, ctx.vault.as_ref(), None)?;
+            let count = payload.accounts.len();
+            let bytes = encrypt_bundle_bytes(&payload, &passphrase)?;
+            upload_backup(&ctx.http, &url, &pin, &bytes).await?;
+            if !quiet {
+                println!("Uploaded encrypted backup ({count} account(s)) to {url}");
+            }
+            Ok(0)
+        }
+    }
+}
+
+async fn cmd_restore(
+    ctx: &AppContext,
+    url_override: Option<&str>,
+    pin_override: Option<&str>,
+    pin_env: Option<&str>,
+    passphrase_override: Option<&str>,
+    passphrase_env: Option<&str>,
+    no_save: bool,
+) -> Result<i32> {
+    let reg = ctx.store.load()?;
+    let url = match url_override.or(reg.settings.backup.url.as_deref()) {
+        Some(u) => validate_backup_url(u)?.to_string(),
+        None => {
+            let raw = prompt_line("Backup endpoint URL: ")?;
+            validate_backup_url(&raw)?.to_string()
+        }
+    };
+    let stored = get_backup_credentials(ctx.vault.as_ref())?;
+    let pin = match (pin_override, pin_env) {
+        (Some(p), _) => p.to_string(),
+        (None, Some(var)) => resolve_secret_input(Some(var), "Upload PIN: ", false)?,
+        (None, None) => match stored.as_ref() {
+            Some(c) => c.pin.clone(),
+            None => resolve_secret_input(None, "Upload PIN: ", false)?,
+        },
+    };
+    let passphrase = match (passphrase_override, passphrase_env) {
+        (Some(p), _) => p.to_string(),
+        (None, Some(var)) => resolve_passphrase(Some(var), false)?,
+        (None, None) => match stored {
+            Some(c) => c.passphrase,
+            None => {
+                let raw = resolve_secret_input(
+                    None,
+                    "Encryption passphrase (Enter if same as PIN): ",
+                    false,
+                )?;
+                if raw.is_empty() {
+                    pin.clone()
+                } else {
+                    raw
+                }
+            }
+        },
+    };
+
+    let raw = download_backup(&ctx.http, &url, &pin).await?;
+    let bundle = decrypt_bundle_bytes(&raw, &passphrase)?;
+    let n = apply_portable_bundle(ctx, bundle)?;
+    if !no_save {
+        set_backup_credentials(
+            ctx.vault.as_ref(),
+            &BackupCredentials { pin, passphrase },
+        )?;
+        ctx.store.update(|r| {
+            r.settings.backup.url = Some(url.clone());
+            r.settings.backup.auto_upload = true;
+            Ok(())
+        })?;
+    }
+    println!("Restored {n} account(s) from online backup.");
     Ok(0)
 }
 
@@ -1323,26 +1739,36 @@ fn cmd_clean(ctx: &AppContext) -> Result<i32> {
     Ok(0)
 }
 
-fn resolve_passphrase(env_name: Option<&str>, confirm: bool) -> Result<String> {
+fn prompt_line(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    let mut buf = String::new();
+    io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim().to_string())
+}
+
+fn resolve_secret_input(env_name: Option<&str>, prompt: &str, confirm: bool) -> Result<String> {
     if let Some(var) = env_name {
         return std::env::var(var).map_err(|_| {
             CoreError::InvalidArgument(format!("environment variable '{var}' is not set"))
         });
     }
-    eprint!("Passphrase: ");
+    eprint!("{prompt}");
     io::stderr().flush()?;
     let pass = rpassword::read_password()?;
     if confirm {
-        eprint!("Confirm passphrase: ");
+        eprint!("Confirm: ");
         io::stderr().flush()?;
         let pass2 = rpassword::read_password()?;
         if pass != pass2 {
-            return Err(CoreError::InvalidArgument(
-                "passphrases do not match".into(),
-            ));
+            return Err(CoreError::InvalidArgument("inputs do not match".into()));
         }
     }
     Ok(pass)
+}
+
+fn resolve_passphrase(env_name: Option<&str>, confirm: bool) -> Result<String> {
+    resolve_secret_input(env_name, "Passphrase: ", confirm)
 }
 
 fn truncate(s: &str, max: usize) -> String {

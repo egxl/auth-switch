@@ -50,6 +50,8 @@ pub struct Settings {
     pub run: RunSettings,
     #[serde(default)]
     pub usage: UsageSettings,
+    #[serde(default)]
+    pub backup: BackupSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +108,14 @@ impl Default for RunSettings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageSettings {
     pub fable_probe: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupSettings {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub auto_upload: bool,
 }
 
 pub struct RegistryStore {
@@ -344,6 +354,8 @@ impl Registry {
             "run.shareConfig" => Some(self.settings.run.share_config.to_string()),
             "run.shareHistory" => Some(self.settings.run.share_history.to_string()),
             "usage.fableProbe" => Some(self.settings.usage.fable_probe.to_string()),
+            "backup.url" => self.settings.backup.url.clone(),
+            "backup.autoUpload" => Some(self.settings.backup.auto_upload.to_string()),
             _ => None,
         }
     }
@@ -395,6 +407,19 @@ impl Registry {
             }
             "usage.fableProbe" => {
                 self.settings.usage.fable_probe = value
+                    .parse()
+                    .map_err(|_| CoreError::InvalidArgument(format!("invalid bool: {value}")))?;
+            }
+            "backup.url" => {
+                let trimmed = value.trim();
+                self.settings.backup.url = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            "backup.autoUpload" => {
+                self.settings.backup.auto_upload = value
                     .parse()
                     .map_err(|_| CoreError::InvalidArgument(format!("invalid bool: {value}")))?;
             }

@@ -1,4 +1,5 @@
 pub mod autoswitch;
+pub mod backup;
 pub mod error;
 pub mod http;
 pub mod provider;

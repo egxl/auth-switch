@@ -10,10 +10,17 @@ Unified cross-platform Rust CLI & `ratatui` dashboard combining **[realiti4/clau
 - **Isolated Terminal Sessions (`asw run` & `asw map`):** Run parallel accounts per terminal (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`) and bind directories to accounts.
 - **Codex & Legacy Interop:** `codex app-server` daemon reload/restart, `asw reset` for Codex reset credits, `--skip-api` rollout fallback, `--cpa` CLIProxyAPI import/export, and `asw import --from claude-swap|codex-auth` migration.
 - **Antigravity CLI:** Use `-p antigravity` or `-p agy` and press `4` for the Antigravity TUI tab. Import an existing `agy-auth` directory with `asw import <agy-auth-dir> --from agy-auth`. Restart `agy` after switching accounts.
+- **PIN-Protected Online Backup (`asw backup` / `asw restore`):** Encrypted `.aswb` bundles can be auto-uploaded to a zero-login Cloudflare Worker (`deploy/cloudflare-worker/`) or Supabase Edge Function (`deploy/supabase-edge-function/`) on account changes, switches, and token refreshes.
 - **Data-Driven Protocol Defs & Upstream Sync:** Volatile endpoints, probe model IDs, and plan aliases live in `providers.toml`, tracked against upstream baselines in `upstream/sources.toml`.
 
 ## Quick Start
 
+**Windows one-line install (zero dependencies from GitHub Releases, or auto-installs Rust/Build Tools from source):**
+```powershell
+irm https://raw.githubusercontent.com/egxl/auth-switch/master/install.ps1 | iex
+```
+
+**Or build from source:**
 ```bash
 cargo install --path crates/auth-switch-cli
 asw add                   # Snapshot active Claude Code / Codex / Antigravity CLI logins
@@ -21,4 +28,6 @@ asw list                  # View 5h/7d quotas and active accounts
 asw                       # Launch unified interactive TUI
 asw switch -p codex work  # Switch active Codex account
 asw auto                  # Watch and auto-rotate before rate limits
+asw backup init --url <endpoint>  # Configure auto-backup and upload immediately
+asw restore --url <endpoint>      # Restore logins + auto-backup config on a new device
 ```
