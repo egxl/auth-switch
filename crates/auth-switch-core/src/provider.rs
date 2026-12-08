@@ -13,6 +13,7 @@ use crate::error::{CoreError, Result};
 pub enum ProviderId {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl ProviderId {
@@ -20,6 +21,7 @@ impl ProviderId {
         match self {
             ProviderId::Claude => "claude",
             ProviderId::Codex => "codex",
+            ProviderId::Antigravity => "antigravity",
         }
     }
 
@@ -27,11 +29,16 @@ impl ProviderId {
         match self {
             ProviderId::Claude => "Claude Code",
             ProviderId::Codex => "Codex",
+            ProviderId::Antigravity => "Antigravity",
         }
     }
 
     pub fn all() -> &'static [ProviderId] {
-        &[ProviderId::Claude, ProviderId::Codex]
+        &[
+            ProviderId::Claude,
+            ProviderId::Codex,
+            ProviderId::Antigravity,
+        ]
     }
 }
 
@@ -48,8 +55,9 @@ impl FromStr for ProviderId {
         match s.trim().to_ascii_lowercase().as_str() {
             "claude" | "claude-code" | "claudecode" | "c" => Ok(ProviderId::Claude),
             "codex" | "openai" | "x" => Ok(ProviderId::Codex),
+            "antigravity" | "agy" | "antigravity-cli" | "a" => Ok(ProviderId::Antigravity),
             other => Err(CoreError::InvalidArgument(format!(
-                "unknown provider '{other}' (expected 'claude' or 'codex')"
+                "unknown provider '{other}' (expected 'claude', 'codex', or 'antigravity')"
             ))),
         }
     }
@@ -282,4 +290,19 @@ pub trait ProviderAdapter: Send + Sync {
         session_dir: &Path,
         opts: &SessionOptions,
     ) -> Result<PreparedSession>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_antigravity_aliases() {
+        for alias in ["antigravity", "agy", "antigravity-cli", "a"] {
+            assert_eq!(
+                alias.parse::<ProviderId>().unwrap(),
+                ProviderId::Antigravity
+            );
+        }
+    }
 }

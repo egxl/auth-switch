@@ -11,6 +11,7 @@ const EMBEDDED_PROVIDERS_TOML: &str = include_str!("../providers.toml");
 pub struct ProvidersConfig {
     pub claude: ClaudeProviderDefs,
     pub codex: CodexProviderDefs,
+    pub antigravity: AntigravityProviderDefs,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,10 +37,30 @@ pub struct CodexProviderDefs {
     pub plan_aliases: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AntigravityProviderDefs {
+    pub oauth_auth_url: String,
+    pub oauth_token_url: String,
+    pub oauth_redirect_uri: String,
+    pub consumer_scopes: String,
+    pub gcp_scopes: String,
+    pub usage_endpoint: String,
+    pub fallback_project_id: String,
+    pub user_agent_prefix: String,
+    pub keyring_service: String,
+    pub keyring_user: String,
+    pub client_id_hash: String,
+    pub client_secret_hashes: Vec<String>,
+    pub gcp_client_id_hash: String,
+    pub gcp_client_secret_hashes: Vec<String>,
+    pub tier_labels: HashMap<String, String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 struct PartialProvidersConfig {
     claude: Option<PartialClaudeDefs>,
     codex: Option<PartialCodexDefs>,
+    antigravity: Option<PartialAntigravityDefs>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -61,6 +82,25 @@ struct PartialCodexDefs {
     reset_credits_consume_url: Option<String>,
     accounts_url: Option<String>,
     plan_aliases: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct PartialAntigravityDefs {
+    oauth_auth_url: Option<String>,
+    oauth_token_url: Option<String>,
+    oauth_redirect_uri: Option<String>,
+    consumer_scopes: Option<String>,
+    gcp_scopes: Option<String>,
+    usage_endpoint: Option<String>,
+    fallback_project_id: Option<String>,
+    user_agent_prefix: Option<String>,
+    keyring_service: Option<String>,
+    keyring_user: Option<String>,
+    client_id_hash: Option<String>,
+    client_secret_hashes: Option<Vec<String>>,
+    gcp_client_id_hash: Option<String>,
+    gcp_client_secret_hashes: Option<Vec<String>>,
+    tier_labels: Option<HashMap<String, String>>,
 }
 
 impl ProvidersConfig {
@@ -127,7 +167,61 @@ impl ProvidersConfig {
                 }
             }
         }
+        if let Some(agy) = ov.antigravity {
+            if let Some(value) = agy.oauth_auth_url {
+                self.antigravity.oauth_auth_url = value;
+            }
+            if let Some(value) = agy.oauth_token_url {
+                self.antigravity.oauth_token_url = value;
+            }
+            if let Some(value) = agy.oauth_redirect_uri {
+                self.antigravity.oauth_redirect_uri = value;
+            }
+            if let Some(value) = agy.consumer_scopes {
+                self.antigravity.consumer_scopes = value;
+            }
+            if let Some(value) = agy.gcp_scopes {
+                self.antigravity.gcp_scopes = value;
+            }
+            if let Some(value) = agy.usage_endpoint {
+                self.antigravity.usage_endpoint = value;
+            }
+            if let Some(value) = agy.fallback_project_id {
+                self.antigravity.fallback_project_id = value;
+            }
+            if let Some(value) = agy.user_agent_prefix {
+                self.antigravity.user_agent_prefix = value;
+            }
+            if let Some(value) = agy.keyring_service {
+                self.antigravity.keyring_service = value;
+            }
+            if let Some(value) = agy.keyring_user {
+                self.antigravity.keyring_user = value;
+            }
+            if let Some(value) = agy.client_id_hash {
+                self.antigravity.client_id_hash = value;
+            }
+            if let Some(value) = agy.client_secret_hashes {
+                self.antigravity.client_secret_hashes = value;
+            }
+            if let Some(value) = agy.gcp_client_id_hash {
+                self.antigravity.gcp_client_id_hash = value;
+            }
+            if let Some(value) = agy.gcp_client_secret_hashes {
+                self.antigravity.gcp_client_secret_hashes = value;
+            }
+            self.antigravity
+                .tier_labels
+                .extend(agy.tier_labels.unwrap_or_default());
+        }
         Ok(())
+    }
+
+    pub fn normalize_antigravity_tier(&self, raw: &str) -> Option<String> {
+        self.antigravity
+            .tier_labels
+            .get(&raw.trim().to_ascii_lowercase())
+            .cloned()
     }
 
     pub fn normalize_codex_plan(&self, raw: &str) -> String {
@@ -147,6 +241,10 @@ mod tests {
         assert_eq!(cfg.claude.usage_probe_model, "claude-haiku-5-5");
         assert_eq!(cfg.normalize_codex_plan("team"), "business");
         assert_eq!(cfg.normalize_codex_plan("ent26"), "enterprise");
+        assert_eq!(
+            cfg.normalize_antigravity_tier("g1-pro-tier").as_deref(),
+            Some("Pro")
+        );
 
         cfg.apply_override_str(
             r#"
@@ -161,6 +259,25 @@ custom_tier = "enterprise"
 
         assert_eq!(cfg.claude.usage_probe_model, "claude-haiku-6-0");
         assert_eq!(cfg.normalize_codex_plan("custom_tier"), "enterprise");
+        cfg.apply_override_str(
+            r#"
+[antigravity]
+fallback_project_id = "local-project"
+[antigravity.tier_labels]
+g1-pro-tier = "Custom Pro"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.antigravity.fallback_project_id, "local-project");
+        assert_eq!(cfg.antigravity.keyring_service, "gemini");
+        assert_eq!(
+            cfg.normalize_antigravity_tier(" G1-PRO-TIER ").as_deref(),
+            Some("Custom Pro")
+        );
+        assert_eq!(
+            cfg.normalize_antigravity_tier("free-tier").as_deref(),
+            Some("Free")
+        );
         // Unmodified keys stay intact
         assert_eq!(cfg.normalize_codex_plan("team"), "business");
     }

@@ -29,6 +29,7 @@ enum TabFilter {
     All,
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl TabFilter {
@@ -37,6 +38,7 @@ impl TabFilter {
             Self::All => 0,
             Self::Claude => 1,
             Self::Codex => 2,
+            Self::Antigravity => 3,
         }
     }
 
@@ -44,7 +46,8 @@ impl TabFilter {
         match self {
             Self::All => Self::Claude,
             Self::Claude => Self::Codex,
-            Self::Codex => Self::All,
+            Self::Codex => Self::Antigravity,
+            Self::Antigravity => Self::All,
         }
     }
 
@@ -53,6 +56,7 @@ impl TabFilter {
             Self::All => None,
             Self::Claude => Some(ProviderId::Claude),
             Self::Codex => Some(ProviderId::Codex),
+            Self::Antigravity => Some(ProviderId::Antigravity),
         }
     }
 }
@@ -114,6 +118,7 @@ pub async fn run_tui(
     let tab = match initial_provider {
         Some(ProviderId::Claude) => TabFilter::Claude,
         Some(ProviderId::Codex) => TabFilter::Codex,
+        Some(ProviderId::Antigravity) => TabFilter::Antigravity,
         None => TabFilter::All,
     };
 
@@ -159,6 +164,10 @@ pub async fn run_tui(
                         state.tab = TabFilter::Claude;
                         state.table_state.select(Some(0));
                     }
+                    KeyCode::Char('4') => {
+                        state.tab = TabFilter::Antigravity;
+                        state.table_state.select(Some(0));
+                    }
                     KeyCode::Char('3') => {
                         state.tab = TabFilter::Codex;
                         state.table_state.select(Some(0));
@@ -189,7 +198,7 @@ pub async fn run_tui(
                                             .apply_active(&acc, &sec, &SwitchOptions::default())
                                             .await
                                         {
-                                            Ok(_) => {
+                                            Ok(effect) => {
                                                 let _ = store.update(|r| {
                                                     r.set_active(acc.provider, acc.id.clone());
                                                     Ok(())
@@ -197,14 +206,19 @@ pub async fn run_tui(
                                                 state
                                                     .active_ids
                                                     .insert(acc.provider, acc.id.clone());
-                                                state.status_msg = format!(
-                                                    "Switched {} to {}",
-                                                    acc.provider.display_name(),
-                                                    acc.alias
-                                                        .as_deref()
-                                                        .or(acc.email.as_deref())
-                                                        .unwrap_or(&acc.id)
-                                                );
+                                                state.status_msg = effect
+                                                    .message
+                                                    .map(|message| message.replace('\n', " "))
+                                                    .unwrap_or_else(|| {
+                                                        format!(
+                                                            "Switched {} to {}",
+                                                            acc.provider.display_name(),
+                                                            acc.alias
+                                                                .as_deref()
+                                                                .or(acc.email.as_deref())
+                                                                .unwrap_or(&acc.id)
+                                                        )
+                                                    });
                                             }
                                             Err(e) => {
                                                 state.status_msg = format!("Switch failed: {e}");
@@ -274,13 +288,12 @@ async fn refresh_all(
         let Ok(true) = usage_store.reserve(&acc.id, force, now) else {
             continue;
         };
-        let Ok(Some(sec)) = vault.get_secret(&acc.id) else {
-            continue;
-        };
         let Some(adapter) = adapters.get(&acc.provider) else {
             continue;
         };
-        if let Ok(snap) = adapter.fetch_usage(acc, &sec, false).await {
+        if let Ok(Some(snap)) =
+            crate::cli::fetch_account_usage(vault.as_ref(), adapter.as_ref(), acc, false).await
+        {
             let _ = usage_store.record(&acc.id, snap.clone(), now);
             state.usage_map.insert(acc.id.clone(), snap);
             updated += 1;
@@ -305,7 +318,7 @@ fn render_ui(f: &mut Frame, state: &mut TuiState) {
 }
 
 fn render_header(f: &mut Frame, area: Rect, state: &TuiState) {
-    let titles = vec!["[1] All", "[2] Claude Code", "[3] Codex"];
+    let titles = vec!["[1] All", "[2] Claude Code", "[3] Codex", "[4] Antigravity"];
     let auto_badge = if state.autoswitch_on {
         Span::styled(
             format!(" AUTO: ON ({} @ {}%) ", state.strategy, state.threshold),
@@ -393,7 +406,12 @@ fn render_table(f: &mut Frame, area: Rect, state: &mut TuiState) {
                 Cell::from(act_mark),
                 Cell::from(acc.provider.display_name()),
                 Cell::from(label),
-                Cell::from(acc.plan.clone().unwrap_or_else(|| "-".into())),
+                Cell::from(
+                    snap.and_then(|snapshot| snapshot.plan_override.as_deref())
+                        .or(acc.plan.as_deref())
+                        .unwrap_or("-")
+                        .to_owned(),
+                ),
                 Cell::from(p5),
                 Cell::from(p7),
                 Cell::from(credits),
@@ -443,4 +461,37 @@ fn format_bar(used: f64) -> String {
         "-".repeat(empty),
         used
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn fourth_tab_renders_antigravity_and_cycles_to_all() {
+        let mut state = TuiState {
+            tab: TabFilter::Codex.next(),
+            table_state: TableState::default(),
+            accounts: Vec::new(),
+            active_ids: HashMap::new(),
+            usage_map: HashMap::new(),
+            autoswitch_on: false,
+            strategy: "balanced".into(),
+            threshold: 95.0,
+            status_msg: String::new(),
+        };
+        assert_eq!(state.tab.provider(), Some(ProviderId::Antigravity));
+        assert_eq!(state.tab.next(), TabFilter::All);
+        let mut terminal = Terminal::new(TestBackend::new(110, 12)).unwrap();
+        terminal.draw(|frame| render_ui(frame, &mut state)).unwrap();
+        let content: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(content.contains("[4] Antigravity"));
+    }
 }
