@@ -27,18 +27,22 @@ jobs:
       - name: Install Linux D-Bus headers
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo build --release --workspace --target ${{ matrix.target }}
       - name: Package binaries (Unix)
         if: runner.os != 'Windows'
         run: |
           tar -czf auth-switch-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release asw auth-switch
+          tar -czf asw-decommission-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release asw-decommission
       - name: Package binaries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Compress-Archive -Path target/${{ matrix.target }}/release/asw.exe, target/${{ matrix.target }}/release/auth-switch.exe -DestinationPath auth-switch-${{ matrix.target }}.zip
+          Copy-Item target/${{ matrix.target }}/release/asw-decommission.exe asw-decommission-${{ matrix.target }}.exe
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             auth-switch-${{ matrix.target }}.tar.gz
+            asw-decommission-${{ matrix.target }}.tar.gz
             auth-switch-${{ matrix.target }}.zip
+            asw-decommission-${{ matrix.target }}.exe

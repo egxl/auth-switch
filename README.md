@@ -20,6 +20,11 @@ Unified cross-platform Rust CLI & `ratatui` dashboard combining **[realiti4/clau
 irm https://raw.githubusercontent.com/egxl/auth-switch/master/install.ps1 | iex
 ```
 
+**Windows zero-install ephemeral decommission (downloads slim binary to `%TEMP%`, backs up, wipes local logins, deletes itself):**
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/egxl/auth-switch/master/decommission.ps1))) -Url <endpoint> -Pin <pin> -Yes
+```
+
 **Or build from source:**
 ```bash
 cargo install --path crates/auth-switch-cli
@@ -31,5 +36,6 @@ asw auto                  # Watch and auto-rotate before rate limits
 asw backup init --url <endpoint>  # Configure auto-backup and upload each account
 asw backup list                   # List per-account backups stored on the server
 asw handoff [selector]            # Back up online, then wipe local credentials
+asw decommission                  # Back up, wipe all local data/CLI logins, and uninstall asw
 asw restore [selector]            # Restore one or all accounts on a new device
 ```

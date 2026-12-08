@@ -336,6 +336,32 @@ pub fn delete_backup_credentials(vault: &dyn SecretVault) -> Result<()> {
     vault.delete_secret(BACKUP_CREDENTIALS_KEY)
 }
 
+/// Remove the keyring availability probe entry if present so no `auth-switch` entries remain.
+pub fn delete_keyring_probe() -> Result<()> {
+    if std::env::var("AUTH_SWITCH_FORCE_FILE_VAULT").as_deref() == Ok("1") {
+        return Ok(());
+    }
+    if OsKeyringVault::is_available() {
+        OsKeyringVault.delete_secret(PROBE_ACCOUNT)?;
+    }
+    Ok(())
+}
+
+/// Remove the auth-switch config directory and its parent `auth-switch` root if applicable.
+pub fn wipe_config_dirs(config_dir: &Path) -> Result<()> {
+    if config_dir.exists() {
+        std::fs::remove_dir_all(config_dir)?;
+    }
+    if config_dir.file_name() == Some(std::ffi::OsStr::new("config")) {
+        if let Some(parent) = config_dir.parent() {
+            if parent.file_name() == Some(std::ffi::OsStr::new("auth-switch")) && parent.exists() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn encrypt_bundle_bytes(payload: &PortableBundlePayload, passphrase: &str) -> Result<Vec<u8>> {
     if passphrase.is_empty() {
         return Err(CoreError::InvalidArgument(

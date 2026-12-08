@@ -1,7 +1,9 @@
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::provider::AccountSummary;
+use crate::provider::{AccountSummary, SecretBlob};
+use crate::vault::{encrypt_bundle_bytes, ExportedAccountEntry, PortableBundlePayload};
 
 pub const BACKUP_PIN_HEADER: &str = "x-backup-pin";
 pub const ACCOUNT_PROVIDER_HEADER: &str = "x-account-provider";
@@ -113,6 +115,31 @@ pub async fn download_backup(client: &reqwest::Client, url: &str, pin: &str) -> 
 
     let resp = map_backup_status("download", resp).await?;
     Ok(resp.text().await?)
+}
+
+/// Encrypt and upload each `(AccountSummary, SecretBlob)` pair individually to `/accounts/<id>`.
+pub async fn upload_captured_accounts(
+    client: &reqwest::Client,
+    base_url: &str,
+    pin: &str,
+    passphrase: &str,
+    accounts: &[(AccountSummary, SecretBlob)],
+) -> Result<usize> {
+    let mut uploaded = 0usize;
+    let now = Utc::now().timestamp();
+    for (summary, secret) in accounts {
+        let payload = PortableBundlePayload {
+            exported_at: now,
+            accounts: vec![ExportedAccountEntry {
+                summary: summary.clone(),
+                secret: secret.clone(),
+            }],
+        };
+        let bytes = encrypt_bundle_bytes(&payload, passphrase)?;
+        upload_account_backup(client, base_url, pin, summary, &bytes).await?;
+        uploaded += 1;
+    }
+    Ok(uploaded)
 }
 
 /// Upload a single account's encrypted `.aswb` bundle to `/accounts/<id>`.
