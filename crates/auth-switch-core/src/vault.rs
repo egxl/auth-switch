@@ -167,7 +167,10 @@ impl SecretVault for EncryptedFileVault {
 }
 
 pub enum HybridVault {
-    Keyring(OsKeyringVault),
+    Keyring {
+        keyring: OsKeyringVault,
+        config_dir: PathBuf,
+    },
     File(EncryptedFileVault),
 }
 
@@ -176,7 +179,10 @@ impl HybridVault {
         if std::env::var("AUTH_SWITCH_FORCE_FILE_VAULT").as_deref() != Ok("1")
             && OsKeyringVault::is_available()
         {
-            Ok(Self::Keyring(OsKeyringVault))
+            Ok(Self::Keyring {
+                keyring: OsKeyringVault,
+                config_dir: config_dir.to_path_buf(),
+            })
         } else {
             let pass = EncryptedFileVault::default_passphrase_for_dir(config_dir)?;
             Ok(Self::File(EncryptedFileVault::new(
@@ -185,33 +191,96 @@ impl HybridVault {
             )))
         }
     }
+
+    fn open_overflow_vault(config_dir: &Path) -> Result<EncryptedFileVault> {
+        let pass = EncryptedFileVault::default_passphrase_for_dir(config_dir)?;
+        Ok(EncryptedFileVault::new(config_dir.join("vault.enc"), pass))
+    }
+}
+
+fn is_keyring_size_limit_error(err: &CoreError) -> bool {
+    let CoreError::Vault(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("longer than platform limit")
+        || lower.contains("too long")
+        || lower.contains("too large")
+}
+
+fn set_with_overflow(
+    primary: &dyn SecretVault,
+    overflow: &EncryptedFileVault,
+    account_id: &str,
+    secret: &SecretBlob,
+) -> Result<()> {
+    match primary.set_secret(account_id, secret) {
+        Ok(()) => {
+            if overflow.path.exists() {
+                let _ = overflow.delete_secret(account_id);
+            }
+            Ok(())
+        }
+        Err(err) if is_keyring_size_limit_error(&err) => {
+            overflow.set_secret(account_id, secret)?;
+            let _ = primary.delete_secret(account_id);
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 impl SecretVault for HybridVault {
     fn get_secret(&self, account_id: &str) -> Result<Option<SecretBlob>> {
         match self {
-            Self::Keyring(v) => v.get_secret(account_id),
+            Self::Keyring {
+                keyring,
+                config_dir,
+            } => {
+                if let Some(secret) = keyring.get_secret(account_id)? {
+                    return Ok(Some(secret));
+                }
+                if config_dir.join("vault.enc").exists() {
+                    return Self::open_overflow_vault(config_dir)?.get_secret(account_id);
+                }
+                Ok(None)
+            }
             Self::File(v) => v.get_secret(account_id),
         }
     }
 
     fn set_secret(&self, account_id: &str, secret: &SecretBlob) -> Result<()> {
         match self {
-            Self::Keyring(v) => v.set_secret(account_id, secret),
+            Self::Keyring {
+                keyring,
+                config_dir,
+            } => {
+                let overflow = Self::open_overflow_vault(config_dir)?;
+                set_with_overflow(keyring, &overflow, account_id, secret)
+            }
             Self::File(v) => v.set_secret(account_id, secret),
         }
     }
 
     fn delete_secret(&self, account_id: &str) -> Result<()> {
         match self {
-            Self::Keyring(v) => v.delete_secret(account_id),
+            Self::Keyring {
+                keyring,
+                config_dir,
+            } => {
+                keyring.delete_secret(account_id)?;
+                if config_dir.join("vault.enc").exists() {
+                    Self::open_overflow_vault(config_dir)?.delete_secret(account_id)?;
+                }
+                Ok(())
+            }
             Self::File(v) => v.delete_secret(account_id),
         }
     }
 
     fn backend_name(&self) -> &'static str {
         match self {
-            Self::Keyring(v) => v.backend_name(),
+            Self::Keyring { keyring, .. } => keyring.backend_name(),
             Self::File(v) => v.backend_name(),
         }
     }
@@ -478,5 +547,36 @@ mod tests {
 
         delete_backup_credentials(&vault).unwrap();
         assert!(get_backup_credentials(&vault).unwrap().is_none());
+    }
+
+    #[test]
+    fn oversized_secret_overflows_to_encrypted_file_vault() {
+        struct SizeLimitedVault;
+        impl SecretVault for SizeLimitedVault {
+            fn get_secret(&self, _id: &str) -> Result<Option<SecretBlob>> {
+                Ok(None)
+            }
+            fn set_secret(&self, _id: &str, _secret: &SecretBlob) -> Result<()> {
+                Err(CoreError::Vault(
+                    "Attribute 'password encoded as UTF-16' is longer than platform limit of 2560 chars".into(),
+                ))
+            }
+            fn delete_secret(&self, _id: &str) -> Result<()> {
+                Ok(())
+            }
+            fn backend_name(&self) -> &'static str {
+                "mock-keyring"
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let overflow = EncryptedFileVault::new(dir.path().join("vault.enc"), "test-key");
+        let big = SecretBlob {
+            provider: ProviderId::Codex,
+            payload: serde_json::json!({ "id_token": "x".repeat(4000) }),
+        };
+        set_with_overflow(&SizeLimitedVault, &overflow, "codex:big", &big).unwrap();
+        let loaded = overflow.get_secret("codex:big").unwrap().unwrap();
+        assert_eq!(loaded.payload["id_token"].as_str().unwrap().len(), 4000);
     }
 }

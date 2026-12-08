@@ -1,11 +1,13 @@
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
 use auth_switch_antigravity::{adapter::AntigravityAdapter, migrate::import_from_agy_auth};
 use auth_switch_claude::adapter::ClaudeAdapter;
@@ -1747,19 +1749,86 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(buf.trim().to_string())
 }
 
+fn read_masked_secret(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+
+    if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        io::stdin().read_line(&mut buf)?;
+        return Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
+    }
+
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+        }
+    }
+
+    if enable_raw_mode().is_err() {
+        return Ok(rpassword::read_password()?);
+    }
+    let _guard = RawModeGuard;
+
+    let mut buf = String::new();
+    loop {
+        if let Event::Key(key) = event::read()? {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    eprint!("\r\n");
+                    io::stderr().flush()?;
+                    break;
+                }
+                KeyCode::Backspace => {
+                    if buf.pop().is_some() {
+                        eprint!("\x08 \x08");
+                        io::stderr().flush()?;
+                    }
+                }
+                KeyCode::Esc => {
+                    eprint!("\r\n");
+                    io::stderr().flush()?;
+                    return Err(CoreError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "input cancelled",
+                    )));
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    eprint!("\r\n");
+                    io::stderr().flush()?;
+                    return Err(CoreError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "input cancelled",
+                    )));
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    buf.push(c);
+                    eprint!("*");
+                    io::stderr().flush()?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(buf)
+}
+
 fn resolve_secret_input(env_name: Option<&str>, prompt: &str, confirm: bool) -> Result<String> {
     if let Some(var) = env_name {
         return std::env::var(var).map_err(|_| {
             CoreError::InvalidArgument(format!("environment variable '{var}' is not set"))
         });
     }
-    eprint!("{prompt}");
-    io::stderr().flush()?;
-    let pass = rpassword::read_password()?;
+    let pass = read_masked_secret(prompt)?;
     if confirm {
-        eprint!("Confirm: ");
-        io::stderr().flush()?;
-        let pass2 = rpassword::read_password()?;
+        let pass2 = read_masked_secret("Confirm: ")?;
         if pass != pass2 {
             return Err(CoreError::InvalidArgument("inputs do not match".into()));
         }
