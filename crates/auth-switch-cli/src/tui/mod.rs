@@ -106,6 +106,7 @@ pub async fn run_tui(
     vault: Arc<dyn SecretVault>,
     usage_store: Arc<UsageStore>,
     adapters: HashMap<ProviderId, Arc<dyn ProviderAdapter>>,
+    http: reqwest::Client,
     initial_provider: Option<ProviderId>,
 ) -> Result<()> {
     let reg = store.load()?;
@@ -206,6 +207,12 @@ pub async fn run_tui(
                                                 state
                                                     .active_ids
                                                     .insert(acc.provider, acc.id.clone());
+                                                crate::cli::maybe_auto_backup_with(
+                                                    &store,
+                                                    vault.as_ref(),
+                                                    &http,
+                                                )
+                                                .await;
                                                 state.status_msg = effect
                                                     .message
                                                     .map(|message| message.replace('\n', " "))
@@ -236,8 +243,21 @@ pub async fn run_tui(
                         }
                     }
                     KeyCode::Char('r') => {
-                        refresh_all(&mut state, &vault, &usage_store, &adapters, true).await;
+                        refresh_all(&mut state, &store, &vault, &usage_store, &adapters, &http, true)
+                            .await;
                         last_tick = Instant::now();
+                    }
+                    KeyCode::Char('b') => {
+                        match crate::cli::upload_configured_backup(&store, vault.as_ref(), &http)
+                            .await
+                        {
+                            Ok(n) => {
+                                state.status_msg = format!("Backed up {n} account(s)");
+                            }
+                            Err(e) => {
+                                state.status_msg = format!("Backup failed: {e}");
+                            }
+                        }
                     }
                     KeyCode::Char('x') => {
                         if let Some(acc) = state.selected_account() {
@@ -264,7 +284,7 @@ pub async fn run_tui(
         }
 
         if last_tick.elapsed() >= refresh_interval {
-            refresh_all(&mut state, &vault, &usage_store, &adapters, false).await;
+            refresh_all(&mut state, &store, &vault, &usage_store, &adapters, &http, false).await;
             last_tick = Instant::now();
         }
     };
@@ -277,13 +297,16 @@ pub async fn run_tui(
 
 async fn refresh_all(
     state: &mut TuiState,
+    store: &Arc<RegistryStore>,
     vault: &Arc<dyn SecretVault>,
     usage_store: &Arc<UsageStore>,
     adapters: &HashMap<ProviderId, Arc<dyn ProviderAdapter>>,
+    http: &reqwest::Client,
     force: bool,
 ) {
     let now = Utc::now().timestamp();
     let mut updated = 0usize;
+    let mut refreshed_any_secret = false;
     for acc in &state.accounts {
         let Ok(true) = usage_store.reserve(&acc.id, force, now) else {
             continue;
@@ -291,13 +314,19 @@ async fn refresh_all(
         let Some(adapter) = adapters.get(&acc.provider) else {
             continue;
         };
-        if let Ok(Some(snap)) =
+        if let Ok(Some(outcome)) =
             crate::cli::fetch_account_usage(vault.as_ref(), adapter.as_ref(), acc, false).await
         {
-            let _ = usage_store.record(&acc.id, snap.clone(), now);
-            state.usage_map.insert(acc.id.clone(), snap);
+            if outcome.secret_refreshed {
+                refreshed_any_secret = true;
+            }
+            let _ = usage_store.record(&acc.id, outcome.snapshot.clone(), now);
+            state.usage_map.insert(acc.id.clone(), outcome.snapshot);
             updated += 1;
         }
+    }
+    if refreshed_any_secret {
+        crate::cli::maybe_auto_backup_with(store, vault.as_ref(), http).await;
     }
     state.status_msg = format!("Refreshed {updated} account(s)");
 }
@@ -444,7 +473,7 @@ fn render_table(f: &mut Frame, area: Rect, state: &mut TuiState) {
 
 fn render_footer(f: &mut Frame, area: Rect, state: &TuiState) {
     let text = format!(
-        "{}  |  [j/k] Move  [Enter] Switch  [r] Refresh  [a] Auto  [x] Reset Credit  [Tab] Filter  [q] Quit",
+        "{}  |  [j/k] Move  [Enter] Switch  [r] Refresh  [b] Backup  [a] Auto  [x] Reset Credit  [Tab] Filter  [q] Quit",
         state.status_msg
     );
     let p = Paragraph::new(text).block(Block::default().borders(Borders::ALL));

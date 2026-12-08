@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, Result};
-use crate::provider::{AccountSummary, SecretBlob};
+use crate::provider::{AccountSummary, ProviderId, SecretBlob};
 
 const KEYRING_SERVICE: &str = "auth-switch";
 const PROBE_ACCOUNT: &str = "__auth_switch_probe__";
+const BACKUP_CREDENTIALS_KEY: &str = "__auth_switch_backup__";
 
 pub trait SecretVault: Send + Sync {
     fn get_secret(&self, account_id: &str) -> Result<Option<SecretBlob>>;
@@ -228,7 +229,48 @@ pub struct PortableBundlePayload {
     pub accounts: Vec<ExportedAccountEntry>,
 }
 
-pub fn export_bundle(path: &Path, payload: &PortableBundlePayload, passphrase: &str) -> Result<()> {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupCredentials {
+    pub pin: String,
+    pub passphrase: String,
+}
+
+/// Store PIN and bundle passphrase under a reserved key that is never exported as an account.
+pub fn set_backup_credentials(vault: &dyn SecretVault, creds: &BackupCredentials) -> Result<()> {
+    if creds.pin.trim().is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "backup PIN cannot be empty".into(),
+        ));
+    }
+    if creds.passphrase.is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "backup passphrase cannot be empty".into(),
+        ));
+    }
+    let blob = SecretBlob {
+        provider: ProviderId::Claude,
+        payload: serde_json::to_value(creds)?,
+    };
+    vault.set_secret(BACKUP_CREDENTIALS_KEY, &blob)
+}
+
+pub fn get_backup_credentials(vault: &dyn SecretVault) -> Result<Option<BackupCredentials>> {
+    let Some(blob) = vault.get_secret(BACKUP_CREDENTIALS_KEY)? else {
+        return Ok(None);
+    };
+    let creds = serde_json::from_value(blob.payload)
+        .map_err(|e| CoreError::Vault(format!("invalid backup credentials: {e}")))?;
+    Ok(Some(creds))
+}
+
+pub fn delete_backup_credentials(vault: &dyn SecretVault) -> Result<()> {
+    vault.delete_secret(BACKUP_CREDENTIALS_KEY)
+}
+
+pub fn encrypt_bundle_bytes(
+    payload: &PortableBundlePayload,
+    passphrase: &str,
+) -> Result<Vec<u8>> {
     if passphrase.is_empty() {
         return Err(CoreError::InvalidArgument(
             "export passphrase cannot be empty".into(),
@@ -236,13 +278,22 @@ pub fn export_bundle(path: &Path, payload: &PortableBundlePayload, passphrase: &
     }
     let json_bytes = serde_json::to_vec(payload)?;
     let envelope = encrypt_envelope_bytes(&json_bytes, passphrase)?;
-    write_private_file(path, envelope.as_bytes())
+    Ok(envelope.into_bytes())
+}
+
+pub fn decrypt_bundle_bytes(raw: &str, passphrase: &str) -> Result<PortableBundlePayload> {
+    let bytes = decrypt_envelope_bytes(raw, passphrase)?;
+    serde_json::from_slice(&bytes).map_err(|_| CoreError::InvalidBundleOrPassphrase)
+}
+
+pub fn export_bundle(path: &Path, payload: &PortableBundlePayload, passphrase: &str) -> Result<()> {
+    let envelope_bytes = encrypt_bundle_bytes(payload, passphrase)?;
+    write_private_file(path, &envelope_bytes)
 }
 
 pub fn import_bundle(path: &Path, passphrase: &str) -> Result<PortableBundlePayload> {
     let raw = std::fs::read_to_string(path)?;
-    let bytes = decrypt_envelope_bytes(&raw, passphrase)?;
-    serde_json::from_slice(&bytes).map_err(|_| CoreError::InvalidBundleOrPassphrase)
+    decrypt_bundle_bytes(&raw, passphrase)
 }
 
 fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32]> {
@@ -400,5 +451,35 @@ mod tests {
             restored.accounts[0].secret.payload["accessToken"],
             "sk-ant-test-123"
         );
+    }
+
+    #[test]
+    fn backup_credentials_roundtrip_and_bytes_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = EncryptedFileVault::new(dir.path().join("vault.enc"), "test-secret-key");
+        assert!(get_backup_credentials(&vault).unwrap().is_none());
+
+        let creds = BackupCredentials {
+            pin: "123456".into(),
+            passphrase: "bundle-passphrase".into(),
+        };
+        set_backup_credentials(&vault, &creds).unwrap();
+        assert_eq!(get_backup_credentials(&vault).unwrap(), Some(creds));
+
+        let payload = PortableBundlePayload {
+            exported_at: 1_700_000_999,
+            accounts: vec![ExportedAccountEntry {
+                summary: sample_summary(),
+                secret: sample_secret(),
+            }],
+        };
+        let bytes = encrypt_bundle_bytes(&payload, "bundle-passphrase").unwrap();
+        let raw = String::from_utf8(bytes).unwrap();
+        let decoded = decrypt_bundle_bytes(&raw, "bundle-passphrase").unwrap();
+        assert_eq!(decoded.accounts.len(), 1);
+        assert_eq!(decoded.accounts[0].summary.id, "claude:acct-1");
+
+        delete_backup_credentials(&vault).unwrap();
+        assert!(get_backup_credentials(&vault).unwrap().is_none());
     }
 }

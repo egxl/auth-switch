@@ -49,9 +49,14 @@ fn cli_add_list_switch_export_import_isolated_home() {
         .args(["add", "-p", "claude", "--alias", "personal"])
         .env("AUTH_SWITCH_HOME", &asw_home)
         .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("AGY_AUTH_STORAGE", "file")
+        .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
+        .env("AGY_AUTH_AGY_SETTINGS_FILE", dir.path().join("no-agy-settings.json"))
         .env("CLAUDE_CONFIG_DIR", &claude_dir)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
         .output()
         .unwrap();
     assert!(
@@ -65,9 +70,14 @@ fn cli_add_list_switch_export_import_isolated_home() {
         .args(["list", "--json", "--skip-api"])
         .env("AUTH_SWITCH_HOME", &asw_home)
         .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("AGY_AUTH_STORAGE", "file")
+        .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
+        .env("AGY_AUTH_AGY_SETTINGS_FILE", dir.path().join("no-agy-settings.json"))
         .env("CLAUDE_CONFIG_DIR", &claude_dir)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
         .output()
         .unwrap();
     assert!(list_out.status.success());
@@ -312,4 +322,187 @@ async fn antigravity_quota_refresh_persists_the_rotated_token() {
     let live: serde_json::Value =
         serde_json::from_slice(&fs::read(agy.join("antigravity-oauth-token")).unwrap()).unwrap();
     assert_eq!(live["token"]["refresh_token"], "mock-rotated-refresh");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_backup_init_auto_upload_and_restore() {
+    use std::sync::{Arc, Mutex};
+    use wiremock::{
+        matchers::{header, method, path},
+        Mock, MockServer, Request, Respond, ResponseTemplate,
+    };
+
+    struct StoreRespond {
+        slot: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+    impl Respond for StoreRespond {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            *self.slot.lock().unwrap() = Some(request.body.clone());
+            ResponseTemplate::new(200)
+        }
+    }
+
+    struct LoadRespond {
+        slot: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+    impl Respond for LoadRespond {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            match self.slot.lock().unwrap().as_ref() {
+                Some(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
+                None => ResponseTemplate::new(404),
+            }
+        }
+    }
+
+    let slot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/backup"))
+        .and(header("x-backup-pin", "424242"))
+        .respond_with(StoreRespond { slot: slot.clone() })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/backup"))
+        .and(header("x-backup-pin", "424242"))
+        .respond_with(LoadRespond { slot: slot.clone() })
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let asw_home = dir.path().join("asw1");
+    let asw_home_2 = dir.path().join("asw2");
+    let claude_dir = home.join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(
+        claude_dir.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"at-cl-secret","refreshToken":"rt-cl-secret","subscriptionType":"max"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        claude_dir.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"cl-uuid-bkp","emailAddress":"bkp@example.com"}}"#,
+    )
+    .unwrap();
+
+    let url = format!("{}/backup", server.uri());
+
+    // 1. Single-command `asw backup init` auto-captures active logins & immediately uploads
+    let init_out = Command::new(asw_bin())
+        .args([
+            "backup",
+            "init",
+            "--url",
+            &url,
+            "--pin-env",
+            "TEST_BACKUP_PIN",
+            "--passphrase-env",
+            "TEST_BACKUP_PASS",
+        ])
+        .env("AUTH_SWITCH_HOME", &asw_home)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("AGY_AUTH_STORAGE", "file")
+        .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
+        .env("AGY_AUTH_AGY_SETTINGS_FILE", dir.path().join("no-agy-settings.json"))
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("TEST_BACKUP_PIN", "424242")
+        .env("TEST_BACKUP_PASS", "super-strong-passphrase")
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "backup init stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let uploaded = slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("backup init should have auto-captured and uploaded immediately");
+    let uploaded_text = String::from_utf8(uploaded).unwrap();
+    assert!(uploaded_text.contains("aswb-v1"));
+    assert!(!uploaded_text.contains("at-cl-secret"));
+    assert!(!uploaded_text.contains("rt-cl-secret"));
+
+    // 2. Subsequent `asw add --alias personal` updates alias and auto-uploads again
+    *slot.lock().unwrap() = None;
+    let add_out = Command::new(asw_bin())
+        .args(["add", "-p", "claude", "--alias", "personal"])
+        .env("AUTH_SWITCH_HOME", &asw_home)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("AGY_AUTH_STORAGE", "file")
+        .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
+        .env("AGY_AUTH_AGY_SETTINGS_FILE", dir.path().join("no-agy-settings.json"))
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
+        .output()
+        .unwrap();
+    assert!(
+        add_out.status.success(),
+        "add stderr: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    assert!(
+        slot.lock().unwrap().is_some(),
+        "auto-upload should have pushed updated bundle on `asw add`"
+    );
+
+    // 3. Restore on a clean device config dir (auto-saves backup config for future uploads)
+    let restore_out = Command::new(asw_bin())
+        .args([
+            "restore",
+            "--url",
+            &url,
+            "--pin-env",
+            "TEST_BACKUP_PIN",
+            "--passphrase-env",
+            "TEST_BACKUP_PASS",
+        ])
+        .env("AUTH_SWITCH_HOME", &asw_home_2)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("TEST_BACKUP_PIN", "424242")
+        .env("TEST_BACKUP_PASS", "super-strong-passphrase")
+        .output()
+        .unwrap();
+    assert!(
+        restore_out.status.success(),
+        "restore stderr: {}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+
+    let list_out = Command::new(asw_bin())
+        .args(["list", "--json", "--skip-api"])
+        .env("AUTH_SWITCH_HOME", &asw_home_2)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(parsed["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["accounts"][0]["alias"], "personal");
+    assert_eq!(parsed["accounts"][0]["email"], "bkp@example.com");
+
+    // 4. `asw backup` on restored device works with zero flags
+    *slot.lock().unwrap() = None;
+    let backup_out = Command::new(asw_bin())
+        .args(["backup"])
+        .env("AUTH_SWITCH_HOME", &asw_home_2)
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        backup_out.status.success(),
+        "backup stderr: {}",
+        String::from_utf8_lossy(&backup_out.stderr)
+    );
+    assert!(slot.lock().unwrap().is_some());
 }
