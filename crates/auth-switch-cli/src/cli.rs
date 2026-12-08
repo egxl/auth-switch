@@ -541,16 +541,18 @@ async fn execute(cli: Cli) -> Result<i32> {
             passphrase,
             passphrase_env,
             no_save,
-        }) => cmd_restore(
-            &ctx,
-            url.as_deref(),
-            pin.as_deref(),
-            pin_env.as_deref(),
-            passphrase.as_deref(),
-            passphrase_env.as_deref(),
-            no_save,
-        )
-        .await,
+        }) => {
+            cmd_restore(
+                &ctx,
+                url.as_deref(),
+                pin.as_deref(),
+                pin_env.as_deref(),
+                passphrase.as_deref(),
+                passphrase_env.as_deref(),
+                no_save,
+            )
+            .await
+        }
         Some(Commands::Config { action }) => cmd_config(&ctx, action),
         Some(Commands::Clean) => cmd_clean(&ctx),
         Some(Commands::Completion { shell }) => {
@@ -628,7 +630,9 @@ async fn cmd_list(
                     if outcome.secret_refreshed {
                         any_secret_refreshed = true;
                     }
-                    let _ = ctx.usage_store.record(&acc.id, outcome.snapshot.clone(), now);
+                    let _ = ctx
+                        .usage_store
+                        .record(&acc.id, outcome.snapshot.clone(), now);
                     snap = Some(outcome.snapshot);
                 }
             }
@@ -1452,12 +1456,9 @@ pub(crate) async fn upload_configured_backup(
     http: &reqwest::Client,
 ) -> Result<usize> {
     let reg = store.load()?;
-    let url = reg
-        .settings
-        .backup
-        .url
-        .as_deref()
-        .ok_or_else(|| CoreError::InvalidArgument("backup URL is not configured (run `asw backup init`)".into()))?;
+    let url = reg.settings.backup.url.as_deref().ok_or_else(|| {
+        CoreError::InvalidArgument("backup URL is not configured (run `asw backup init`)".into())
+    })?;
     let creds = get_backup_credentials(vault)?.ok_or_else(|| {
         CoreError::InvalidArgument(
             "backup credentials are not stored (run `asw backup init`)".into(),
@@ -1563,7 +1564,9 @@ async fn cmd_backup(
             if ctx.store.load()?.accounts.is_empty() {
                 let captured = capture_active_accounts(ctx, None, None).await?;
                 if captured == 0 {
-                    println!("No active logins found yet; run `asw add` or `asw login` when ready.");
+                    println!(
+                        "No active logins found yet; run `asw add` or `asw login` when ready."
+                    );
                 }
             }
             if !no_upload {
@@ -1685,10 +1688,7 @@ async fn cmd_restore(
     let bundle = decrypt_bundle_bytes(&raw, &passphrase)?;
     let n = apply_portable_bundle(ctx, bundle)?;
     if !no_save {
-        set_backup_credentials(
-            ctx.vault.as_ref(),
-            &BackupCredentials { pin, passphrase },
-        )?;
+        set_backup_credentials(ctx.vault.as_ref(), &BackupCredentials { pin, passphrase })?;
         ctx.store.update(|r| {
             r.settings.backup.url = Some(url.clone());
             r.settings.backup.auto_upload = true;

@@ -51,7 +51,10 @@ fn cli_add_list_switch_export_import_isolated_home() {
         .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
         .env("AGY_AUTH_STORAGE", "file")
         .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
-        .env("AGY_AUTH_AGY_SETTINGS_FILE", dir.path().join("no-agy-settings.json"))
+        .env(
+            "AGY_AUTH_AGY_SETTINGS_FILE",
+            dir.path().join("no-agy-settings.json"),
+        )
         .env("CLAUDE_CONFIG_DIR", &claude_dir)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
@@ -72,7 +75,10 @@ fn cli_add_list_switch_export_import_isolated_home() {
         .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
         .env("AGY_AUTH_STORAGE", "file")
         .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
-        .env("AGY_AUTH_AGY_SETTINGS_FILE", dir.path().join("no-agy-settings.json"))
+        .env(
+            "AGY_AUTH_AGY_SETTINGS_FILE",
+            dir.path().join("no-agy-settings.json"),
+        )
         .env("CLAUDE_CONFIG_DIR", &claude_dir)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
@@ -404,7 +410,10 @@ async fn cli_backup_init_auto_upload_and_restore() {
         .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
         .env("AGY_AUTH_STORAGE", "file")
         .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
-        .env("AGY_AUTH_AGY_SETTINGS_FILE", dir.path().join("no-agy-settings.json"))
+        .env(
+            "AGY_AUTH_AGY_SETTINGS_FILE",
+            dir.path().join("no-agy-settings.json"),
+        )
         .env("CLAUDE_CONFIG_DIR", &claude_dir)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
@@ -438,7 +447,10 @@ async fn cli_backup_init_auto_upload_and_restore() {
         .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
         .env("AGY_AUTH_STORAGE", "file")
         .env("AGY_AUTH_AGY_TOKEN_FILE", dir.path().join("no-agy-token"))
-        .env("AGY_AUTH_AGY_SETTINGS_FILE", dir.path().join("no-agy-settings.json"))
+        .env(
+            "AGY_AUTH_AGY_SETTINGS_FILE",
+            dir.path().join("no-agy-settings.json"),
+        )
         .env("CLAUDE_CONFIG_DIR", &claude_dir)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
