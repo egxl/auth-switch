@@ -444,7 +444,24 @@ pub async fn run_cli_from_env() -> i32 {
 
 async fn dispatch(cli: Cli) -> i32 {
     let json_mode = cli.json;
-    match execute(cli).await {
+    let result = if let Some(Commands::Completion { shell }) = cli.command {
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = Cli::command();
+            let shell = match shell {
+                CompletionShell::Bash => Shell::Bash,
+                CompletionShell::Zsh => Shell::Zsh,
+                CompletionShell::Fish => Shell::Fish,
+                CompletionShell::Pwsh => Shell::PowerShell,
+            };
+            generate(shell, &mut cmd, "asw", &mut io::stdout());
+            0
+        })
+        .await
+        .map_err(|err| CoreError::Provider(format!("completion generation failed: {err}")))
+    } else {
+        execute(cli).await
+    };
+    match result {
         Ok(code) => code,
         Err(err) => {
             if json_mode {
@@ -710,17 +727,7 @@ async fn execute(cli: Cli) -> Result<i32> {
         }
         Some(Commands::Config { action }) => cmd_config(&ctx, action),
         Some(Commands::Clean) => cmd_clean(&ctx),
-        Some(Commands::Completion { shell }) => {
-            let mut cmd = Cli::command();
-            let s = match shell {
-                CompletionShell::Bash => Shell::Bash,
-                CompletionShell::Zsh => Shell::Zsh,
-                CompletionShell::Fish => Shell::Fish,
-                CompletionShell::Pwsh => Shell::PowerShell,
-            };
-            generate(s, &mut cmd, "asw", &mut io::stdout());
-            Ok(0)
-        }
+        Some(Commands::Completion { .. }) => unreachable!("handled by dispatch"),
     }
 }
 

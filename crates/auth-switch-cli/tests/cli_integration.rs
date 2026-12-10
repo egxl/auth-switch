@@ -17,8 +17,7 @@ fn cli_help_and_completion_work() {
     let dir = tempfile::tempdir().unwrap();
     let comp = Command::new(asw_bin())
         .args(["completion", "pwsh"])
-        .env("AUTH_SWITCH_HOME", dir.path())
-        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+        .env("AUTH_SWITCH_HOME", dir.path().join("unused"))
         .output()
         .expect("asw completion pwsh should run");
     assert!(
@@ -27,6 +26,7 @@ fn cli_help_and_completion_work() {
         String::from_utf8_lossy(&comp.stderr)
     );
     assert!(!comp.stdout.is_empty());
+    assert!(!dir.path().join("unused").exists());
 }
 
 #[test]
