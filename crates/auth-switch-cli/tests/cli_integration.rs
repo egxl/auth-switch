@@ -14,11 +14,18 @@ fn cli_help_and_completion_work() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Unified multi-provider account switcher"));
 
+    let dir = tempfile::tempdir().unwrap();
     let comp = Command::new(asw_bin())
         .args(["completion", "pwsh"])
+        .env("AUTH_SWITCH_HOME", dir.path())
+        .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
         .output()
         .expect("asw completion pwsh should run");
-    assert!(comp.status.success());
+    assert!(
+        comp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
     assert!(!comp.stdout.is_empty());
 }
 
