@@ -24,6 +24,7 @@ use auth_switch_core::backup::{
     delete_remote_account, download_account_backup, download_backup, list_remote_accounts,
     upload_captured_accounts, validate_backup_url, RemoteAccountBackup,
 };
+use auth_switch_core::credential_sessions::{access_expiry, selected_secret, CredentialSessions};
 use auth_switch_core::error::{CoreError, Result};
 use auth_switch_core::http::build_http_client;
 use auth_switch_core::provider::{
@@ -101,6 +102,11 @@ pub enum Commands {
         strategy: Option<AutoSwitchStrategy>,
         #[arg(long = "no-restart-daemon")]
         no_restart_daemon: bool,
+    },
+    /// Manage the saved login sessions for an account
+    Sessions {
+        #[command(subcommand)]
+        action: SessionCmd,
     },
     /// Remove one or more stored accounts
     Remove {
@@ -354,6 +360,22 @@ pub enum ConfigCmd {
     UpdateDefs,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum SessionCmd {
+    /// Show saved sessions and access token expiration
+    List { account: String },
+    /// Give a saved session a label
+    Label {
+        account: String,
+        session: String,
+        label: String,
+    },
+    /// Choose the session used by future account operations
+    Select { account: String, session: String },
+    /// Remove a saved session from the vault
+    Remove { account: String, session: String },
+}
+
 pub struct AppContext {
     pub store: Arc<RegistryStore>,
     pub vault: Arc<dyn SecretVault>,
@@ -422,7 +444,24 @@ pub async fn run_cli_from_env() -> i32 {
 
 async fn dispatch(cli: Cli) -> i32 {
     let json_mode = cli.json;
-    match execute(cli).await {
+    let result = if let Some(Commands::Completion { shell }) = cli.command {
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = Cli::command();
+            let shell = match shell {
+                CompletionShell::Bash => Shell::Bash,
+                CompletionShell::Zsh => Shell::Zsh,
+                CompletionShell::Fish => Shell::Fish,
+                CompletionShell::Pwsh => Shell::PowerShell,
+            };
+            generate(shell, &mut cmd, "asw", &mut io::stdout());
+            0
+        })
+        .await
+        .map_err(|err| CoreError::Provider(format!("completion generation failed: {err}")))
+    } else {
+        execute(cli).await
+    };
+    match result {
         Ok(code) => code,
         Err(err) => {
             if json_mode {
@@ -476,6 +515,9 @@ async fn execute(cli: Cli) -> Result<i32> {
             cmd_list(&ctx, provider_filter, active, skip_api, cli.json).await
         }
         Some(Commands::Add { alias }) => cmd_add(&ctx, provider_filter, alias).await,
+        Some(Commands::Sessions { action }) => {
+            cmd_sessions(&ctx, provider_filter, action, cli.json).await
+        }
         Some(Commands::Login {
             selector,
             device_auth,
@@ -685,17 +727,7 @@ async fn execute(cli: Cli) -> Result<i32> {
         }
         Some(Commands::Config { action }) => cmd_config(&ctx, action),
         Some(Commands::Clean) => cmd_clean(&ctx),
-        Some(Commands::Completion { shell }) => {
-            let mut cmd = Cli::command();
-            let s = match shell {
-                CompletionShell::Bash => Shell::Bash,
-                CompletionShell::Zsh => Shell::Zsh,
-                CompletionShell::Fish => Shell::Fish,
-                CompletionShell::Pwsh => Shell::PowerShell,
-            };
-            generate(s, &mut cmd, "asw", &mut io::stdout());
-            Ok(0)
-        }
+        Some(Commands::Completion { .. }) => unreachable!("handled by dispatch"),
     }
 }
 
@@ -705,20 +737,39 @@ pub(crate) struct FetchUsageOutcome {
 }
 
 pub(crate) async fn fetch_account_usage(
+    store: &RegistryStore,
     vault: &dyn SecretVault,
     adapter: &dyn ProviderAdapter,
     account: &AccountSummary,
     skip_api: bool,
 ) -> Result<Option<FetchUsageOutcome>> {
-    let Some(mut secret) = vault.get_secret(&account.id)? else {
+    let sessions = CredentialSessions::load(vault, &account.id)?;
+    let Some(session) = sessions.selected() else {
         return Ok(None);
     };
+    let mut secret = session.secret.clone();
     let mut secret_refreshed = false;
     if account.provider == ProviderId::Antigravity && !skip_api {
         if let Some(refreshed) = adapter.refresh_secret(account, &secret).await? {
-            vault.set_secret(&account.id, &refreshed)?;
+            secret_refreshed = store.update(|registry| {
+                let mut current = CredentialSessions::load(vault, &account.id)?;
+                let Some(saved) = current
+                    .session_mut(&session.id)
+                    .filter(|saved| saved.secret.payload == session.secret.payload)
+                else {
+                    return Ok(false);
+                };
+                saved.access_token_expires_at = access_expiry(&refreshed);
+                saved.secret = refreshed.clone();
+                current.save(vault, &account.id, account.provider)?;
+                if let Some(summary) = registry.accounts.iter_mut().find(|a| a.id == account.id) {
+                    summary.access_token_expires_at = current
+                        .selected()
+                        .and_then(|selected| selected.access_token_expires_at);
+                }
+                Ok(true)
+            })?;
             secret = refreshed;
-            secret_refreshed = true;
         }
     }
     let snapshot = adapter.fetch_usage(account, &secret, skip_api).await?;
@@ -754,8 +805,14 @@ async fn cmd_list(
         let mut snap = ctx.usage_store.get(&acc.id)?;
         if ctx.usage_store.reserve(&acc.id, false, now)? {
             if let Some(adapter) = ctx.adapters.get(&acc.provider) {
-                if let Ok(Some(outcome)) =
-                    fetch_account_usage(ctx.vault.as_ref(), adapter.as_ref(), acc, skip_api).await
+                if let Ok(Some(outcome)) = fetch_account_usage(
+                    &ctx.store,
+                    ctx.vault.as_ref(),
+                    adapter.as_ref(),
+                    acc,
+                    skip_api,
+                )
+                .await
                 {
                     if outcome.secret_refreshed {
                         any_secret_refreshed = true;
@@ -855,9 +912,9 @@ async fn capture_active_accounts(
                 cap.summary.alias = Some(al.clone());
             }
             let id = cap.summary.id.clone();
-            ctx.vault.set_secret(&id, &cap.secret)?;
             ctx.store.update(|reg| {
-                reg.upsert_account(cap.summary);
+                let summary = save_captured_session(ctx.vault.as_ref(), cap.summary, cap.secret)?;
+                reg.upsert_account(summary);
                 reg.set_active(pid, id.clone());
                 Ok(())
             })?;
@@ -866,6 +923,100 @@ async fn capture_active_accounts(
         }
     }
     Ok(added)
+}
+
+fn save_captured_session(
+    vault: &dyn SecretVault,
+    mut account: AccountSummary,
+    secret: auth_switch_core::provider::SecretBlob,
+) -> Result<AccountSummary> {
+    let mut sessions = CredentialSessions::load(vault, &account.id)?;
+    sessions.capture(secret, account.access_token_expires_at);
+    sessions.save(vault, &account.id, account.provider)?;
+    account.access_token_expires_at = sessions
+        .selected()
+        .and_then(|session| session.access_token_expires_at);
+    Ok(account)
+}
+
+async fn cmd_sessions(
+    ctx: &AppContext,
+    provider: Option<ProviderId>,
+    action: SessionCmd,
+    json: bool,
+) -> Result<i32> {
+    let selector = match &action {
+        SessionCmd::List { account }
+        | SessionCmd::Label { account, .. }
+        | SessionCmd::Select { account, .. }
+        | SessionCmd::Remove { account, .. } => account,
+    };
+    if matches!(action, SessionCmd::List { .. }) {
+        let registry = ctx.store.load()?;
+        let account = registry.resolve_selector(selector, provider)?;
+        let sessions = CredentialSessions::load(ctx.vault.as_ref(), &account.id)?;
+        let now = Utc::now().timestamp();
+        if json {
+            let rows: Vec<_> = sessions.sessions().iter().map(|session| {
+                serde_json::json!({
+                    "id": session.id,
+                    "label": session.label,
+                    "selected": sessions.selected().is_some_and(|selected| selected.id == session.id),
+                    "access_token_expires_at": session.access_token_expires_at,
+                    "access_token_expired": session.access_token_expires_at.map(|expiry| expiry <= now)
+                })
+            }).collect();
+            print_json(&rows);
+        } else if sessions.sessions().is_empty() {
+            println!("No saved sessions.");
+        } else {
+            for session in sessions.sessions() {
+                let selected = sessions
+                    .selected()
+                    .is_some_and(|selected| selected.id == session.id);
+                let expiry = session
+                    .access_token_expires_at
+                    .and_then(|time| chrono::DateTime::from_timestamp(time, 0))
+                    .map(|time| {
+                        let status = if time.timestamp() <= now {
+                            " (expired)"
+                        } else {
+                            ""
+                        };
+                        format!("{}{status}", time.to_rfc3339())
+                    })
+                    .unwrap_or_else(|| "unknown".into());
+                println!(
+                    "{} {}  {}  Access token expiry: {expiry}",
+                    if selected { "*" } else { " " },
+                    session.id,
+                    session.label.as_deref().unwrap_or("(unlabeled)")
+                );
+            }
+        }
+        return Ok(0);
+    }
+    ctx.store.update(|registry| {
+        let account = registry.resolve_selector(selector, provider)?;
+        let id = account.id.clone();
+        let provider = account.provider;
+        let mut sessions = CredentialSessions::load(ctx.vault.as_ref(), &id)?;
+        match &action {
+            SessionCmd::Label { session, label, .. } => sessions.rename(session, label)?,
+            SessionCmd::Select { session, .. } => sessions.select(session)?,
+            SessionCmd::Remove { session, .. } => sessions.remove(session)?,
+            SessionCmd::List { .. } => unreachable!(),
+        }
+        sessions.save(ctx.vault.as_ref(), &id, provider)?;
+        if let Some(summary) = registry.accounts.iter_mut().find(|a| a.id == id) {
+            summary.access_token_expires_at = sessions
+                .selected()
+                .and_then(|selected| selected.access_token_expires_at);
+        }
+        Ok(())
+    })?;
+    maybe_auto_backup(ctx).await;
+    Ok(0)
 }
 
 async fn cmd_add(
@@ -907,9 +1058,9 @@ async fn cmd_login(
 
     let cap = adapter.login(&LoginOptions { device_auth, alias }).await?;
     let id = cap.summary.id.clone();
-    ctx.vault.set_secret(&id, &cap.secret)?;
     ctx.store.update(|reg| {
-        reg.upsert_account(cap.summary);
+        let summary = save_captured_session(ctx.vault.as_ref(), cap.summary, cap.secret)?;
+        reg.upsert_account(summary);
         Ok(())
     })?;
     println!("Logged in and saved {} account: {id}", pid.display_name());
@@ -982,9 +1133,7 @@ async fn cmd_switch(
         ));
     };
 
-    let secret = ctx
-        .vault
-        .get_secret(&target.id)?
+    let secret = selected_secret(ctx.vault.as_ref(), &target.id)?
         .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", target.id)))?;
     let adapter = ctx
         .adapters
@@ -1052,7 +1201,6 @@ async fn cmd_remove(
     };
 
     for id in &to_remove {
-        let _ = ctx.vault.delete_secret(id);
         let sess_dir = ctx.sessions.session_dir_for(id);
         if sess_dir.exists() {
             let _ = std::fs::remove_dir_all(&sess_dir);
@@ -1060,6 +1208,9 @@ async fn cmd_remove(
     }
 
     ctx.store.update(|r| {
+        for id in &to_remove {
+            ctx.vault.delete_secret(id)?;
+        }
         r.accounts.retain(|a| !to_remove.contains(&a.id));
         r.active.retain(|_, id| !to_remove.contains(id));
         r.previous_active.retain(|_, id| !to_remove.contains(id));
@@ -1131,9 +1282,14 @@ async fn cmd_auto(
             for acc in &accounts {
                 if ctx.usage_store.reserve(&acc.id, false, now)? {
                     if let Some(adapter) = ctx.adapters.get(&pid) {
-                        if let Ok(Some(outcome)) =
-                            fetch_account_usage(ctx.vault.as_ref(), adapter.as_ref(), acc, false)
-                                .await
+                        if let Ok(Some(outcome)) = fetch_account_usage(
+                            &ctx.store,
+                            ctx.vault.as_ref(),
+                            adapter.as_ref(),
+                            acc,
+                            false,
+                        )
+                        .await
                         {
                             if outcome.secret_refreshed {
                                 should_backup = true;
@@ -1165,9 +1321,10 @@ async fn cmd_auto(
             if let AutoSwitchDecision::Switch { ref to_id, .. } = decision {
                 exit_code = 0;
                 if !dry_run {
-                    if let (Some(sec), Some(adapter)) =
-                        (ctx.vault.get_secret(to_id)?, ctx.adapters.get(&pid))
-                    {
+                    if let (Some(sec), Some(adapter)) = (
+                        selected_secret(ctx.vault.as_ref(), to_id)?,
+                        ctx.adapters.get(&pid),
+                    ) {
                         let target = reg.resolve_selector(to_id, Some(pid))?;
                         let effect = adapter
                             .apply_active(target, &sec, &SwitchOptions::default())
@@ -1240,9 +1397,7 @@ async fn cmd_run(
     };
 
     let acc = reg.resolve_selector(&target_id, None)?;
-    let secret = ctx
-        .vault
-        .get_secret(&acc.id)?
+    let secret = selected_secret(ctx.vault.as_ref(), &acc.id)?
         .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", acc.id)))?;
     let adapter = ctx
         .adapters
@@ -1389,9 +1544,7 @@ async fn cmd_reset(
 ) -> Result<i32> {
     let reg = ctx.store.load()?;
     let acc = reg.resolve_selector(selector, provider_filter)?.clone();
-    let secret = ctx
-        .vault
-        .get_secret(&acc.id)?
+    let secret = selected_secret(ctx.vault.as_ref(), &acc.id)?
         .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", acc.id)))?;
     let adapter = ctx
         .adapters
@@ -1432,7 +1585,7 @@ fn cmd_export(
             if acc.provider != ProviderId::Codex {
                 continue;
             }
-            if let Some(sec) = ctx.vault.get_secret(&acc.id)? {
+            if let Some(sec) = selected_secret(ctx.vault.as_ref(), &acc.id)? {
                 let name = acc
                     .alias
                     .as_deref()
@@ -1487,9 +1640,9 @@ async fn cmd_import(
         };
         let n = caps.len();
         for cap in caps {
-            ctx.vault.set_secret(&cap.summary.id, &cap.secret)?;
             ctx.store.update(|r| {
-                r.upsert_account(cap.summary);
+                let summary = save_captured_session(ctx.vault.as_ref(), cap.summary, cap.secret)?;
+                r.upsert_account(summary);
                 Ok(())
             })?;
         }
@@ -1506,9 +1659,9 @@ async fn cmd_import(
             cap.summary.alias = Some(al);
         }
         let id = cap.summary.id.clone();
-        ctx.vault.set_secret(&id, &cap.secret)?;
         ctx.store.update(|r| {
-            r.upsert_account(cap.summary);
+            let summary = save_captured_session(ctx.vault.as_ref(), cap.summary, cap.secret)?;
+            r.upsert_account(summary);
             Ok(())
         })?;
         println!("Imported CPA account: {id}");
@@ -1525,9 +1678,9 @@ async fn cmd_import(
                     cap.summary.alias = Some(al.clone());
                 }
             }
-            ctx.vault.set_secret(&cap.summary.id, &cap.secret)?;
             ctx.store.update(|r| {
-                r.upsert_account(cap.summary);
+                let summary = save_captured_session(ctx.vault.as_ref(), cap.summary, cap.secret)?;
+                r.upsert_account(summary);
                 Ok(())
             })?;
         }
@@ -1556,10 +1709,7 @@ fn build_portable_bundle(
     let mut entries = Vec::new();
     for acc in reg.accounts_for(provider_filter) {
         if let Some(sec) = vault.get_secret(&acc.id)? {
-            entries.push(ExportedAccountEntry {
-                summary: acc.clone(),
-                secret: sec,
-            });
+            entries.push(ExportedAccountEntry::from_vault_secret(acc.clone(), sec)?);
         }
     }
     Ok(PortableBundlePayload {
@@ -1571,9 +1721,20 @@ fn build_portable_bundle(
 fn apply_portable_bundle(ctx: &AppContext, bundle: PortableBundlePayload) -> Result<usize> {
     let n = bundle.accounts.len();
     for entry in bundle.accounts {
-        ctx.vault.set_secret(&entry.summary.id, &entry.secret)?;
+        let incoming = match entry.credential_sessions {
+            Some(sessions) => sessions,
+            None => CredentialSessions::decode(entry.secret)?,
+        };
         ctx.store.update(|r| {
-            r.upsert_account(entry.summary);
+            let mut summary = entry.summary;
+            let id = &summary.id;
+            let mut local = CredentialSessions::load(ctx.vault.as_ref(), id)?;
+            local.merge(incoming);
+            local.save(ctx.vault.as_ref(), id, summary.provider)?;
+            summary.access_token_expires_at = local
+                .selected()
+                .and_then(|selected| selected.access_token_expires_at);
+            r.upsert_account(summary);
             Ok(())
         })?;
     }
@@ -2108,7 +2269,6 @@ async fn cmd_handoff(
     let ids: Vec<String> = selected.iter().map(|a| a.id.clone()).collect();
     let mut providers_to_clear = Vec::new();
     for acc in &selected {
-        let _ = ctx.vault.delete_secret(&acc.id);
         let sess_dir = ctx.sessions.session_dir_for(&acc.id);
         if sess_dir.exists() {
             let _ = std::fs::remove_dir_all(&sess_dir);
@@ -2122,6 +2282,9 @@ async fn cmd_handoff(
 
     let full_wipe = selector.is_none() && provider_filter.is_none();
     ctx.store.update(|r| {
+        for id in &ids {
+            ctx.vault.delete_secret(id)?;
+        }
         r.accounts.retain(|a| !ids.contains(&a.id));
         r.active.retain(|_, id| !ids.contains(id));
         r.previous_active.retain(|_, id| !ids.contains(id));

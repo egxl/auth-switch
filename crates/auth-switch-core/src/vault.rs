@@ -7,6 +7,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use fs2::FileExt;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -141,6 +142,21 @@ impl EncryptedFileVault {
         let env = encrypt_envelope_bytes(&plaintext, &self.passphrase)?;
         write_private_file(&self.path, env.as_bytes())
     }
+
+    fn lock_writes(&self) -> Result<std::fs::File> {
+        let lock_path = self.path.with_extension("enc.lock");
+        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        lock.lock_exclusive()?;
+        Ok(lock)
+    }
 }
 
 impl SecretVault for EncryptedFileVault {
@@ -150,12 +166,14 @@ impl SecretVault for EncryptedFileVault {
     }
 
     fn set_secret(&self, account_id: &str, secret: &SecretBlob) -> Result<()> {
+        let _lock = self.lock_writes()?;
         let mut map = self.load_map()?;
         map.secrets.insert(account_id.to_string(), secret.clone());
         self.save_map(&map)
     }
 
     fn delete_secret(&self, account_id: &str) -> Result<()> {
+        let _lock = self.lock_writes()?;
         let mut map = self.load_map()?;
         map.secrets.remove(account_id);
         self.save_map(&map)
@@ -290,6 +308,30 @@ impl SecretVault for HybridVault {
 pub struct ExportedAccountEntry {
     pub summary: AccountSummary,
     pub secret: SecretBlob,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_sessions: Option<crate::credential_sessions::CredentialSessions>,
+}
+
+impl ExportedAccountEntry {
+    pub fn from_vault_secret(summary: AccountSummary, secret: SecretBlob) -> Result<Self> {
+        use crate::credential_sessions::CredentialSessions;
+        if !CredentialSessions::is_encoded(&secret) {
+            return Ok(Self {
+                summary,
+                secret,
+                credential_sessions: None,
+            });
+        }
+        let sessions = CredentialSessions::decode(secret.clone())?;
+        Ok(Self {
+            summary,
+            secret: sessions
+                .selected()
+                .map(|s| s.secret.clone())
+                .unwrap_or(secret),
+            credential_sessions: Some(sessions),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -528,6 +570,7 @@ mod tests {
             accounts: vec![ExportedAccountEntry {
                 summary: sample_summary(),
                 secret: sample_secret(),
+                credential_sessions: None,
             }],
         };
 
@@ -563,6 +606,7 @@ mod tests {
             accounts: vec![ExportedAccountEntry {
                 summary: sample_summary(),
                 secret: sample_secret(),
+                credential_sessions: None,
             }],
         };
         let bytes = encrypt_bundle_bytes(&payload, "bundle-passphrase").unwrap();

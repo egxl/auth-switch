@@ -1,5 +1,8 @@
 pub mod autoswitch;
 pub mod backup;
+pub mod credential_sessions;
+#[cfg(test)]
+mod credential_sessions_tests;
 pub mod error;
 pub mod http;
 pub mod provider;

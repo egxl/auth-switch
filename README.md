@@ -38,4 +38,26 @@ asw backup list                   # List per-account backups stored on the serve
 asw handoff [selector]            # Back up online, then wipe local credentials
 asw decommission                  # Back up, wipe all local data/CLI logins, and uninstall asw
 asw restore [selector]            # Restore one or all accounts on a new device
+asw sessions list <account>       # Show login sessions and access token expiry
 ```
+
+## Saved login sessions
+
+`asw add` and `asw login` save credentials under the account. A distinct login
+adds a session and becomes the selected session. Restore adds missing sessions
+while preserving local credentials and the current selection.
+
+```bash
+asw sessions list work
+asw sessions label work <session-id> laptop
+asw sessions select work laptop
+asw switch work
+asw sessions remove work <expired-session-id>
+```
+
+Use a session ID, a unique ID prefix, or a label. An expired access token may
+still be refreshable. Removing a session deletes its saved credential. Switching
+applies the currently selected session to the provider CLI.
+
+In the TUI, press `r` to refresh usage. The footer shows progress while you
+continue navigating.
