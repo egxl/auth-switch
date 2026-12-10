@@ -15,7 +15,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Tabs};
 use ratatui::{Frame, Terminal};
+use tokio::task::JoinSet;
 
+use auth_switch_core::credential_sessions::selected_secret;
 use auth_switch_core::error::Result;
 use auth_switch_core::provider::{
     AccountSummary, ProviderAdapter, ProviderId, SwitchOptions, UsageSnapshot,
@@ -71,6 +73,7 @@ struct TuiState {
     strategy: String,
     threshold: f64,
     status_msg: String,
+    refresh_started: Option<Instant>,
 }
 
 impl TuiState {
@@ -133,6 +136,7 @@ pub async fn run_tui(
         strategy: reg.settings.autoswitch.strategy,
         threshold: reg.settings.autoswitch.threshold_pct,
         status_msg: "Ready. Press [r] to refresh usage, [Enter] to switch, [q] to quit.".into(),
+        refresh_started: None,
     };
     if !state.visible_accounts().is_empty() {
         state.table_state.select(Some(0));
@@ -146,10 +150,28 @@ pub async fn run_tui(
 
     let refresh_interval = Duration::from_secs(reg.settings.live.interval_seconds.max(5));
     let mut last_tick = Instant::now();
+    let mut refresh_tasks: JoinSet<(HashMap<String, UsageSnapshot>, usize)> = JoinSet::new();
 
     let res = loop {
+        if let Some(result) = refresh_tasks.try_join_next() {
+            state.refresh_started = None;
+            last_tick = Instant::now();
+            match result {
+                Ok((snapshots, failed)) => {
+                    let updated = snapshots.len();
+                    state.usage_map.extend(snapshots);
+                    state.status_msg = if failed == 0 {
+                        format!("Refreshed {updated} account(s)")
+                    } else {
+                        format!("Refreshed {updated} account(s), {failed} failed")
+                    };
+                }
+                Err(err) => state.status_msg = format!("Refresh failed: {err}"),
+            }
+        }
         terminal.draw(|f| render_ui(f, &mut state))?;
 
+        let mut force_refresh = false;
         if event::poll(Duration::from_millis(120))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Press {
@@ -192,7 +214,7 @@ pub async fn run_tui(
                     }
                     KeyCode::Enter => {
                         if let Some(acc) = state.selected_account() {
-                            match vault.get_secret(&acc.id) {
+                            match selected_secret(vault.as_ref(), &acc.id) {
                                 Ok(Some(sec)) => {
                                     if let Some(adapter) = adapters.get(&acc.provider) {
                                         match adapter
@@ -243,17 +265,7 @@ pub async fn run_tui(
                         }
                     }
                     KeyCode::Char('r') => {
-                        refresh_all(
-                            &mut state,
-                            &store,
-                            &vault,
-                            &usage_store,
-                            &adapters,
-                            &http,
-                            true,
-                        )
-                        .await;
-                        last_tick = Instant::now();
+                        force_refresh = true;
                     }
                     KeyCode::Char('b') => {
                         match crate::cli::upload_configured_backup(&store, vault.as_ref(), &http)
@@ -271,7 +283,8 @@ pub async fn run_tui(
                         if let Some(acc) = state.selected_account() {
                             if let Some(adapter) = adapters.get(&acc.provider) {
                                 if adapter.supports_reset_credits() {
-                                    if let Ok(Some(sec)) = vault.get_secret(&acc.id) {
+                                    if let Ok(Some(sec)) = selected_secret(vault.as_ref(), &acc.id)
+                                    {
                                         match adapter.redeem_reset_credit(&acc, &sec, None).await {
                                             Ok(r) => state.status_msg = r.message,
                                             Err(e) => {
@@ -291,21 +304,32 @@ pub async fn run_tui(
             }
         }
 
-        if last_tick.elapsed() >= refresh_interval {
-            refresh_all(
-                &mut state,
-                &store,
-                &vault,
-                &usage_store,
-                &adapters,
-                &http,
-                false,
-            )
-            .await;
-            last_tick = Instant::now();
+        if refresh_tasks.is_empty() && (force_refresh || last_tick.elapsed() >= refresh_interval) {
+            state.refresh_started = Some(Instant::now());
+            let accounts = state.accounts.clone();
+            let (store, vault, usage_store, adapters, http) = (
+                store.clone(),
+                vault.clone(),
+                usage_store.clone(),
+                adapters.clone(),
+                http.clone(),
+            );
+            refresh_tasks.spawn(async move {
+                refresh_all(
+                    &accounts,
+                    &store,
+                    vault.as_ref(),
+                    &usage_store,
+                    &adapters,
+                    &http,
+                    force_refresh,
+                )
+                .await
+            });
         }
     };
 
+    refresh_tasks.abort_all();
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
@@ -313,39 +337,39 @@ pub async fn run_tui(
 }
 
 async fn refresh_all(
-    state: &mut TuiState,
-    store: &Arc<RegistryStore>,
-    vault: &Arc<dyn SecretVault>,
-    usage_store: &Arc<UsageStore>,
+    accounts: &[AccountSummary],
+    store: &RegistryStore,
+    vault: &dyn SecretVault,
+    usage_store: &UsageStore,
     adapters: &HashMap<ProviderId, Arc<dyn ProviderAdapter>>,
     http: &reqwest::Client,
     force: bool,
-) {
+) -> (HashMap<String, UsageSnapshot>, usize) {
     let now = Utc::now().timestamp();
-    let mut updated = 0usize;
+    let mut snapshots = HashMap::new();
+    let mut failed = 0;
     let mut refreshed_any_secret = false;
-    for acc in &state.accounts {
+    for acc in accounts {
         let Ok(true) = usage_store.reserve(&acc.id, force, now) else {
             continue;
         };
         let Some(adapter) = adapters.get(&acc.provider) else {
             continue;
         };
-        if let Ok(Some(outcome)) =
-            crate::cli::fetch_account_usage(vault.as_ref(), adapter.as_ref(), acc, false).await
-        {
-            if outcome.secret_refreshed {
-                refreshed_any_secret = true;
+        match crate::cli::fetch_account_usage(store, vault, adapter.as_ref(), acc, false).await {
+            Ok(Some(outcome)) => {
+                refreshed_any_secret |= outcome.secret_refreshed;
+                let _ = usage_store.record(&acc.id, outcome.snapshot.clone(), now);
+                snapshots.insert(acc.id.clone(), outcome.snapshot);
             }
-            let _ = usage_store.record(&acc.id, outcome.snapshot.clone(), now);
-            state.usage_map.insert(acc.id.clone(), outcome.snapshot);
-            updated += 1;
+            Ok(None) => {}
+            Err(_) => failed += 1,
         }
     }
     if refreshed_any_secret {
-        crate::cli::maybe_auto_backup_with(store, vault.as_ref(), http).await;
+        crate::cli::maybe_auto_backup_with(store, vault, http).await;
     }
-    state.status_msg = format!("Refreshed {updated} account(s)");
+    (snapshots, failed)
 }
 
 fn render_ui(f: &mut Frame, state: &mut TuiState) {
@@ -353,7 +377,7 @@ fn render_ui(f: &mut Frame, state: &mut TuiState) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Min(8),
+            Constraint::Min(0),
             Constraint::Length(3),
         ])
         .split(f.area());
@@ -489,9 +513,14 @@ fn render_table(f: &mut Frame, area: Rect, state: &mut TuiState) {
 }
 
 fn render_footer(f: &mut Frame, area: Rect, state: &TuiState) {
+    let status = state.refresh_started.map(|started| {
+        let frames = ["|", "/", "-", "\\"];
+        let frame = (started.elapsed().as_millis() / 120) as usize % frames.len();
+        format!("{} Refreshing usage…", frames[frame])
+    });
     let text = format!(
         "{}  |  [j/k] Move  [Enter] Switch  [r] Refresh  [b] Backup  [a] Auto  [x] Reset Credit  [Tab] Filter  [q] Quit",
-        state.status_msg
+        status.as_deref().unwrap_or(&state.status_msg)
     );
     let p = Paragraph::new(text).block(Block::default().borders(Borders::ALL));
     f.render_widget(p, area);
@@ -526,6 +555,7 @@ mod tests {
             strategy: "balanced".into(),
             threshold: 95.0,
             status_msg: String::new(),
+            refresh_started: None,
         };
         assert_eq!(state.tab.provider(), Some(ProviderId::Antigravity));
         assert_eq!(state.tab.next(), TabFilter::All);
@@ -539,5 +569,17 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(content.contains("[4] Antigravity"));
+
+        state.refresh_started = Some(Instant::now());
+        state.move_selection(1);
+        terminal.draw(|f| render_ui(f, &mut state)).unwrap();
+        let content: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(content.contains("Refreshing usage"));
     }
 }

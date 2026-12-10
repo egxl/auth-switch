@@ -467,6 +467,7 @@ async fn cli_backup_init_auto_upload_and_restore() {
     let asw_home = dir.path().join("asw1");
     let asw_home_2 = dir.path().join("asw2");
     let claude_dir = home.join(".claude");
+    let codex_dir = home.join(".codex");
     std::fs::create_dir_all(&claude_dir).unwrap();
     std::fs::write(
         claude_dir.join(".credentials.json"),
@@ -502,6 +503,7 @@ async fn cli_backup_init_auto_upload_and_restore() {
             dir.path().join("no-agy-settings.json"),
         )
         .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env("CODEX_HOME", &codex_dir)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("APPDATA", &home)
@@ -528,6 +530,11 @@ async fn cli_backup_init_auto_upload_and_restore() {
     }
 
     // 2. Subsequent `asw add --alias personal` updates alias and auto-uploads updated metadata
+    std::fs::write(
+        claude_dir.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"another-access","refreshToken":"another-refresh","expiresAt":1700000000000,"subscriptionType":"max"}}"#,
+    )
+    .unwrap();
     store.lock().unwrap().clear();
     let add_out = Command::new(asw_bin())
         .args(["add", "-p", "claude", "--alias", "personal"])
@@ -607,6 +614,42 @@ async fn cli_backup_init_auto_upload_and_restore() {
     assert_eq!(parsed["accounts"].as_array().unwrap().len(), 1);
     assert_eq!(parsed["accounts"][0]["alias"], "personal");
     assert_eq!(parsed["accounts"][0]["email"], "bkp@example.com");
+
+    let run_sessions = |args: &[&str]| {
+        let out = Command::new(asw_bin())
+            .arg("sessions")
+            .args(args)
+            .env("AUTH_SWITCH_HOME", &asw_home_2)
+            .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let sessions = || {
+        serde_json::from_slice::<Vec<serde_json::Value>>(&run_sessions(&[
+            "list", "personal", "--json",
+        ]))
+        .unwrap()
+    };
+    let restored = sessions();
+    assert_eq!(restored.len(), 2);
+    let expired = restored
+        .iter()
+        .find(|s| s["access_token_expired"] == true)
+        .unwrap();
+    let id = expired["id"].as_str().unwrap();
+    assert_eq!(expired["selected"], true);
+    run_sessions(&["label", "personal", id, "old-laptop"]);
+    assert!(sessions().iter().any(|s| s["label"] == "old-laptop"));
+    run_sessions(&["remove", "personal", "old-laptop"]);
+    let remaining = sessions();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["selected"], true);
 
     // 4. `asw backup` on restored device works with zero flags
     store.lock().unwrap().clear();

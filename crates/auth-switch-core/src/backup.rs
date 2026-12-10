@@ -130,10 +130,10 @@ pub async fn upload_captured_accounts(
     for (summary, secret) in accounts {
         let payload = PortableBundlePayload {
             exported_at: now,
-            accounts: vec![ExportedAccountEntry {
-                summary: summary.clone(),
-                secret: secret.clone(),
-            }],
+            accounts: vec![ExportedAccountEntry::from_vault_secret(
+                summary.clone(),
+                secret.clone(),
+            )?],
         };
         let bytes = encrypt_bundle_bytes(&payload, passphrase)?;
         upload_account_backup(client, base_url, pin, summary, &bytes).await?;
