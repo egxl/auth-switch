@@ -53,6 +53,7 @@ impl LocalBackupArchive {
         let lock = self.root.join(format!(".{}.lock", name.to_string_lossy()));
         let file = fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(lock)?;
@@ -289,6 +290,7 @@ impl BackupUploadQueue {
         let lock_path = self.path.with_extension("lock");
         let file = fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(lock_path)?;

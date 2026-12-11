@@ -1934,6 +1934,7 @@ fn apply_portable_bundle(ctx: &AppContext, bundle: PortableBundlePayload) -> Res
     Ok(n)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_accounts_individually(
     store: &RegistryStore,
     accounts: &[&AccountSummary],

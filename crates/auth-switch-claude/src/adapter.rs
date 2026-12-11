@@ -131,10 +131,7 @@ impl ProviderAdapter for ClaudeAdapter {
 
         let payload: ClaudeCredentialPayload = serde_json::from_value(secret.payload.clone())?;
 
-        if let Err(e) = write_live_credentials(&config_dir, &payload.credentials_json) {
-            // A failed atomic write leaves the old credentials in place.
-            return Err(e);
-        }
+        write_live_credentials(&config_dir, &payload.credentials_json)?;
 
         if let Err(e) = write_oauth_account(&global_cfg, payload.oauth_account.as_ref()) {
             if read_live_credentials(&config_dir).ok().flatten().as_ref()
