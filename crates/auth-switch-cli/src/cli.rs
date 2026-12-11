@@ -683,7 +683,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             passphrase,
             passphrase_env,
         }) => {
-            cmd_backup(
+            Box::pin(cmd_backup(
                 &ctx,
                 provider_filter,
                 action,
@@ -695,7 +695,7 @@ async fn execute(cli: Cli) -> Result<i32> {
                 passphrase.as_deref(),
                 passphrase_env.as_deref(),
                 cli.json,
-            )
+            ))
             .await
         }
         Some(Commands::Restore {
@@ -736,7 +736,7 @@ async fn execute(cli: Cli) -> Result<i32> {
                 println!("Merged {count} account(s) from backup version {version}.");
                 return Ok(0);
             }
-            cmd_restore(
+            Box::pin(cmd_restore(
                 &ctx,
                 provider_filter,
                 selector.as_deref(),
@@ -746,7 +746,7 @@ async fn execute(cli: Cli) -> Result<i32> {
                 passphrase.as_deref(),
                 passphrase_env.as_deref(),
                 no_save,
-            )
+            ))
             .await
         }
         Some(Commands::Handoff {
@@ -759,7 +759,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             keep_live,
             yes,
         }) => {
-            cmd_handoff(
+            Box::pin(cmd_handoff(
                 &ctx,
                 provider_filter,
                 selector.as_deref(),
@@ -770,7 +770,7 @@ async fn execute(cli: Cli) -> Result<i32> {
                 passphrase_env.as_deref(),
                 keep_live,
                 yes,
-            )
+            ))
             .await
         }
         Some(Commands::Decommission {
@@ -784,7 +784,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             keep_binary,
             yes,
         }) => {
-            cmd_decommission(
+            Box::pin(cmd_decommission(
                 &ctx,
                 url.as_deref(),
                 pin.as_deref(),
@@ -795,7 +795,7 @@ async fn execute(cli: Cli) -> Result<i32> {
                 keep_live,
                 keep_binary,
                 yes,
-            )
+            ))
             .await
         }
         Some(Commands::Config { action }) => cmd_config(&ctx, action),
