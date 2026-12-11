@@ -19,3 +19,12 @@ Zero-login, PIN-protected endpoint for `asw backup` and `asw restore`.
    - Upload anytime: `asw backup` (or press `b` in the TUI)
    - Auto-uploads automatically on `asw add`, `asw remove`, `asw import`, `asw switch`, `asw auto`, and token refreshes.
    - Restore on a new device: `asw restore --url https://<PROJECT_REF>.supabase.co/functions/v1/backup`
+
+## Account history API
+
+`PUT /accounts/{encoded-id}` accepts optional `x-backup-version`; if omitted, the server assigns a UUID. Reusing an ID with identical bytes is idempotent; reusing it with different bytes returns `409`. The existing account `GET` and `DELETE` routes continue to address latest. Before replacing a pre-history latest bundle, the endpoint archives it as a baseline. Versions older than 30 days are removed during uploads, while the latest uploaded version is retained.
+
+- `GET /accounts/{encoded-id}/versions` returns `{ "versions": [{ "id", "created_at", "size" }] }`.
+- `GET /accounts/{encoded-id}/versions/{version_id}` returns the original bytes.
+- `DELETE /accounts/{encoded-id}/versions` purges history while preserving latest.
+- `DELETE /accounts/{encoded-id}` deletes latest and account metadata while preserving history.

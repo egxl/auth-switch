@@ -39,7 +39,7 @@ impl ClaudeAdapter {
         }
     }
 
-    fn capture_from_dir(
+    pub fn capture_from_dir(
         config_dir: &Path,
         global_cfg: &Path,
     ) -> Result<Option<CapturedCredential>> {
@@ -111,29 +111,41 @@ impl ProviderAdapter for ClaudeAdapter {
         &self,
         _account: &AccountSummary,
         secret: &SecretBlob,
-        _opts: &SwitchOptions,
+        opts: &SwitchOptions,
     ) -> Result<SwitchEffect> {
         let config_dir = resolve_claude_config_dir();
         let global_cfg = resolve_claude_global_config_path();
         let _locks = acquire_claude_locks(&config_dir, &global_cfg)?;
 
-        let prev_creds = read_live_credentials(&config_dir).ok().flatten();
-        let prev_oauth = read_oauth_account(&global_cfg).ok().flatten();
+        let prev_creds = read_live_credentials(&config_dir)?;
+        let prev_oauth = read_oauth_account(&global_cfg)?;
+        if let Some(expected) = &opts.expected_live {
+            let actual =
+                Self::capture_from_dir(&config_dir, &global_cfg)?.map(|cap| cap.secret.payload);
+            if actual != expected.as_ref().map(|secret| secret.payload.clone()) {
+                return Err(CoreError::Provider(
+                    "live Claude credentials changed during switch".into(),
+                ));
+            }
+        }
 
         let payload: ClaudeCredentialPayload = serde_json::from_value(secret.payload.clone())?;
 
-        if let Err(e) = write_live_credentials(&config_dir, &payload.credentials_json) {
-            if let Some(pc) = prev_creds {
-                let _ = write_live_credentials(&config_dir, &pc);
-            }
-            return Err(e);
-        }
+        write_live_credentials(&config_dir, &payload.credentials_json)?;
 
         if let Err(e) = write_oauth_account(&global_cfg, payload.oauth_account.as_ref()) {
-            if let Some(pc) = prev_creds {
-                let _ = write_live_credentials(&config_dir, &pc);
+            if read_live_credentials(&config_dir).ok().flatten().as_ref()
+                == Some(&payload.credentials_json)
+            {
+                if let Some(pc) = prev_creds {
+                    let _ = write_live_credentials(&config_dir, &pc);
+                } else {
+                    let _ = delete_live_credentials(&config_dir);
+                }
             }
-            let _ = write_oauth_account(&global_cfg, prev_oauth.as_ref());
+            if read_oauth_account(&global_cfg).ok() == Some(payload.oauth_account.clone()) {
+                let _ = write_oauth_account(&global_cfg, prev_oauth.as_ref());
+            }
             return Err(e);
         }
 

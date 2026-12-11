@@ -5,3 +5,8 @@ compatibility_date = "2026-10-01"
 [[kv_namespaces]]
 binding = "BACKUPS"
 id = "9049b0dc054c41b9926e9d535661ce85"
+
+# Optional when R2 is enabled for the account:
+# [[r2_buckets]]
+# binding = "HISTORY"
+# bucket_name = "asw-backup-history"

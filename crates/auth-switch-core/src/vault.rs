@@ -18,6 +18,7 @@ use crate::provider::{AccountSummary, ProviderId, SecretBlob};
 const KEYRING_SERVICE: &str = "auth-switch";
 const PROBE_ACCOUNT: &str = "__auth_switch_probe__";
 const BACKUP_CREDENTIALS_KEY: &str = "__auth_switch_backup__";
+pub const BACKUP_MIRROR_PIN_KEY: &str = "__auth_switch_backup_mirror__";
 
 pub trait SecretVault: Send + Sync {
     fn get_secret(&self, account_id: &str) -> Result<Option<SecretBlob>>;

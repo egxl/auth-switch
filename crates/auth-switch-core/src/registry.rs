@@ -115,6 +115,8 @@ pub struct BackupSettings {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
+    pub mirror_url: Option<String>,
+    #[serde(default)]
     pub auto_upload: bool,
 }
 

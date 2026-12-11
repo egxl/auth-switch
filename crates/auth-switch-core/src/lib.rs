@@ -1,5 +1,6 @@
 pub mod autoswitch;
 pub mod backup;
+pub mod backup_archive;
 pub mod credential_sessions;
 #[cfg(test)]
 mod credential_sessions_tests;

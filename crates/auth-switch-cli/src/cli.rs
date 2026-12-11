@@ -22,7 +22,7 @@ use auth_switch_core::autoswitch::{
 };
 use auth_switch_core::backup::{
     delete_remote_account, download_account_backup, download_backup, list_remote_accounts,
-    upload_captured_accounts, validate_backup_url, RemoteAccountBackup,
+    validate_backup_url, RemoteAccountBackup,
 };
 use auth_switch_core::credential_sessions::{access_expiry, selected_secret, CredentialSessions};
 use auth_switch_core::error::{CoreError, Result};
@@ -39,7 +39,7 @@ use auth_switch_core::vault::{
     decrypt_bundle_bytes, delete_backup_credentials, delete_keyring_probe, export_bundle,
     get_backup_credentials, import_bundle, set_backup_credentials, wipe_config_dirs,
     write_private_file, BackupCredentials, ExportedAccountEntry, HybridVault,
-    PortableBundlePayload, SecretVault,
+    PortableBundlePayload, SecretVault, BACKUP_MIRROR_PIN_KEY as MIRROR_PIN_KEY,
 };
 
 use crate::json_output::{
@@ -86,6 +86,9 @@ pub enum Commands {
     Add {
         #[arg(long)]
         alias: Option<String>,
+        /// Capture a distinct login as another saved session
+        #[arg(long)]
+        new_session: bool,
     },
     /// Log into a new account (or refresh an existing account's login)
     Login {
@@ -215,6 +218,10 @@ pub enum Commands {
     /// Download and restore one or all accounts from encrypted online backups
     Restore {
         selector: Option<String>,
+        #[arg(long, requires = "selector")]
+        version: Option<String>,
+        #[arg(long, value_enum, requires = "version")]
+        source: Option<BackupSource>,
         #[arg(long)]
         url: Option<String>,
         #[arg(long)]
@@ -301,6 +308,31 @@ pub enum AliasCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum BackupCmd {
+    /// Configure a second independent cloud backup endpoint
+    Mirror {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        pin_env: Option<String>,
+    },
+    /// List encrypted backup versions for an account
+    History {
+        selector: String,
+        #[arg(long, value_enum, default_value = "primary")]
+        source: BackupSource,
+    },
+    /// Save a specific encrypted backup version without restoring it
+    Download {
+        selector: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long, value_enum, default_value = "primary")]
+        source: BackupSource,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+    },
     /// Configure backup endpoint URL, upload PIN, encryption passphrase, and auto-upload
     Init {
         #[arg(long)]
@@ -330,6 +362,9 @@ pub enum BackupCmd {
     /// Delete a backed-up account from the server
     Delete {
         selector: String,
+        /// Remove archived versions and queued uploads on this device and both configured clouds
+        #[arg(long)]
+        purge_history: bool,
         #[arg(long)]
         url: Option<String>,
         #[arg(long)]
@@ -344,6 +379,13 @@ pub enum BackupCmd {
         #[arg(long = "clear-credentials")]
         clear_credentials: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum BackupSource {
+    Local,
+    Primary,
+    Mirror,
 }
 
 #[derive(Debug, Subcommand)]
@@ -514,7 +556,9 @@ async fn execute(cli: Cli) -> Result<i32> {
             }
             cmd_list(&ctx, provider_filter, active, skip_api, cli.json).await
         }
-        Some(Commands::Add { alias }) => cmd_add(&ctx, provider_filter, alias).await,
+        Some(Commands::Add { alias, new_session }) => {
+            cmd_add(&ctx, provider_filter, alias, new_session).await
+        }
         Some(Commands::Sessions { action }) => {
             cmd_sessions(&ctx, provider_filter, action, cli.json).await
         }
@@ -656,6 +700,8 @@ async fn execute(cli: Cli) -> Result<i32> {
         }
         Some(Commands::Restore {
             selector,
+            version,
+            source,
             url,
             pin,
             pin_env,
@@ -663,6 +709,33 @@ async fn execute(cli: Cli) -> Result<i32> {
             passphrase_env,
             no_save,
         }) => {
+            if let (Some(selector), Some(version)) = (&selector, &version) {
+                let source = source.unwrap_or(BackupSource::Primary);
+                let endpoint = if url.is_some() || pin.is_some() || pin_env.is_some() {
+                    if !matches!(source, BackupSource::Primary) {
+                        return Err(CoreError::InvalidArgument(
+                            "endpoint overrides require the primary backup source".into(),
+                        ));
+                    }
+                    Some(resolve_url_and_pin(
+                        &ctx,
+                        url.as_deref(),
+                        pin.as_deref(),
+                        pin_env.as_deref(),
+                        false,
+                    )?)
+                } else {
+                    None
+                };
+                let (id, bytes) =
+                    read_backup_version(&ctx, selector, provider_filter, version, source, endpoint)
+                        .await?;
+                let passphrase = version_passphrase(&ctx, passphrase, passphrase_env.as_deref())?;
+                let bundle = decrypt_account_version(&id, &bytes, &passphrase)?;
+                let count = apply_portable_bundle(&ctx, bundle)?;
+                println!("Merged {count} account(s) from backup version {version}.");
+                return Ok(0);
+            }
             cmd_restore(
                 &ctx,
                 provider_filter,
@@ -897,6 +970,7 @@ async fn capture_active_accounts(
     ctx: &AppContext,
     provider_filter: Option<ProviderId>,
     alias: Option<String>,
+    new_session: bool,
 ) -> Result<usize> {
     let targets: Vec<ProviderId> = match provider_filter {
         Some(p) => vec![p],
@@ -913,7 +987,23 @@ async fn capture_active_accounts(
             }
             let id = cap.summary.id.clone();
             ctx.store.update(|reg| {
-                let summary = save_captured_session(ctx.vault.as_ref(), cap.summary, cap.secret)?;
+                let summary = if pid == ProviderId::Claude || new_session {
+                    let mut summary = cap.summary;
+                    let mut sessions = CredentialSessions::load(ctx.vault.as_ref(), &id)?;
+                    if new_session {
+                        sessions
+                            .capture_new_session(cap.secret, summary.access_token_expires_at)?;
+                    } else {
+                        sessions
+                            .capture_live_claude(cap.secret, summary.access_token_expires_at)?;
+                    }
+                    sessions.save(ctx.vault.as_ref(), &id, pid)?;
+                    summary.access_token_expires_at =
+                        sessions.selected().and_then(|s| s.access_token_expires_at);
+                    summary
+                } else {
+                    save_captured_session(ctx.vault.as_ref(), cap.summary, cap.secret)?
+                };
                 reg.upsert_account(summary);
                 reg.set_active(pid, id.clone());
                 Ok(())
@@ -937,6 +1027,51 @@ fn save_captured_session(
         .selected()
         .and_then(|session| session.access_token_expires_at);
     Ok(account)
+}
+
+pub(crate) async fn switch_preserving_claude(
+    store: &RegistryStore,
+    vault: &dyn SecretVault,
+    adapter: &dyn ProviderAdapter,
+    target: &AccountSummary,
+    opts: &SwitchOptions,
+) -> Result<auth_switch_core::provider::SwitchEffect> {
+    let mut guarded_opts = opts.clone();
+    if target.provider == ProviderId::Claude {
+        let active = store.load()?.active.get(&ProviderId::Claude).cloned();
+        let captured = adapter.capture_active().await?;
+        guarded_opts.expected_live = Some(captured.as_ref().map(|cap| cap.secret.clone()));
+        if let Some(cap) = captured {
+            let id = active.ok_or_else(|| CoreError::Provider("live Claude credentials have no recorded active account; capture them before switching".into()))?;
+            if cap.summary.id != id
+                || id.starts_with("claude:rt-")
+                || id.starts_with("claude:hash-")
+            {
+                return Err(CoreError::Provider(
+                    "cannot safely identify live Claude credentials; capture them before switching"
+                        .into(),
+                ));
+            }
+            store.update(|reg| {
+                if reg.active.get(&ProviderId::Claude) != Some(&id) {
+                    return Err(CoreError::Provider(
+                        "active Claude account changed during switch".into(),
+                    ));
+                }
+                let mut sessions = CredentialSessions::load(vault, &id)?;
+                sessions.capture_live_claude(cap.secret, cap.summary.access_token_expires_at)?;
+                sessions.save(vault, &id, ProviderId::Claude)?;
+                if let Some(account) = reg.accounts.iter_mut().find(|a| a.id == id) {
+                    account.access_token_expires_at =
+                        sessions.selected().and_then(|s| s.access_token_expires_at);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    let secret = selected_secret(vault, &target.id)?
+        .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", target.id)))?;
+    adapter.apply_active(target, &secret, &guarded_opts).await
 }
 
 async fn cmd_sessions(
@@ -1023,8 +1158,9 @@ async fn cmd_add(
     ctx: &AppContext,
     provider_filter: Option<ProviderId>,
     alias: Option<String>,
+    new_session: bool,
 ) -> Result<i32> {
-    let added = capture_active_accounts(ctx, provider_filter, alias).await?;
+    let added = capture_active_accounts(ctx, provider_filter, alias, new_session).await?;
     if added == 0 {
         println!("No active Claude Code, Codex, or Antigravity logins found to add.");
     } else {
@@ -1133,16 +1269,22 @@ async fn cmd_switch(
         ));
     };
 
-    let secret = selected_secret(ctx.vault.as_ref(), &target.id)?
-        .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", target.id)))?;
     let adapter = ctx
         .adapters
         .get(&target.provider)
         .ok_or_else(|| CoreError::Unsupported(target.provider.to_string()))?;
 
-    let effect = adapter
-        .apply_active(&target, &secret, &SwitchOptions { no_restart_daemon })
-        .await?;
+    let effect = switch_preserving_claude(
+        &ctx.store,
+        ctx.vault.as_ref(),
+        adapter.as_ref(),
+        &target,
+        &SwitchOptions {
+            no_restart_daemon,
+            ..Default::default()
+        },
+    )
+    .await?;
 
     ctx.store.update(|r| {
         r.set_active(target.provider, target.id.clone());
@@ -1321,14 +1463,16 @@ async fn cmd_auto(
             if let AutoSwitchDecision::Switch { ref to_id, .. } = decision {
                 exit_code = 0;
                 if !dry_run {
-                    if let (Some(sec), Some(adapter)) = (
-                        selected_secret(ctx.vault.as_ref(), to_id)?,
-                        ctx.adapters.get(&pid),
-                    ) {
+                    if let Some(adapter) = ctx.adapters.get(&pid) {
                         let target = reg.resolve_selector(to_id, Some(pid))?;
-                        let effect = adapter
-                            .apply_active(target, &sec, &SwitchOptions::default())
-                            .await?;
+                        let effect = switch_preserving_claude(
+                            &ctx.store,
+                            ctx.vault.as_ref(),
+                            adapter.as_ref(),
+                            target,
+                            &SwitchOptions::default(),
+                        )
+                        .await?;
                         if let Some(message) = &effect.message {
                             eprintln!("{message}");
                         }
@@ -1397,14 +1541,30 @@ async fn cmd_run(
     };
 
     let acc = reg.resolve_selector(&target_id, None)?;
-    let secret = selected_secret(ctx.vault.as_ref(), &acc.id)?
-        .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", acc.id)))?;
+    let _run_lock = if acc.provider == ProviderId::Claude {
+        Some(ctx.sessions.lock_account_run(&acc.id)?)
+    } else {
+        None
+    };
+    let sessions = CredentialSessions::load(ctx.vault.as_ref(), &acc.id)?;
+    let selected = sessions
+        .selected()
+        .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", acc.id)))?
+        .clone();
+    let secret = selected.secret.clone();
     let adapter = ctx
         .adapters
         .get(&acc.provider)
         .ok_or_else(|| CoreError::Unsupported(acc.provider.to_string()))?;
 
-    let session_dir = ctx.sessions.session_dir_for(&acc.id);
+    let base_dir = ctx.sessions.session_dir_for(&acc.id);
+    std::fs::create_dir_all(&base_dir)?;
+    // Retain the directory on failure so the child's rotated token remains recoverable.
+    let session_dir = if acc.provider == ProviderId::Claude {
+        tempfile::tempdir_in(&base_dir)?.keep()
+    } else {
+        base_dir.clone()
+    };
     let opts = SessionOptions {
         share_config: !no_share && reg.settings.run.share_config,
         share_history: !no_share_history && reg.settings.run.share_history,
@@ -1412,7 +1572,40 @@ async fn cmd_run(
     let prepared = adapter
         .prepare_session(acc, &secret, &session_dir, &opts)
         .await?;
-    SessionManager::spawn_prepared(&prepared, &args)
+    if acc.provider == ProviderId::Claude && !opts.share_history {
+        auth_switch_claude::session::prepare_private_history(&base_dir, &session_dir)?;
+    }
+    let exit = SessionManager::spawn_prepared(&prepared, &args)?;
+    if acc.provider == ProviderId::Claude {
+        let captured =
+            ClaudeAdapter::capture_from_dir(&session_dir, &session_dir.join(".claude.json"))?
+                .ok_or_else(|| {
+                    CoreError::Provider("Claude session finished without credentials".into())
+                })?;
+        if captured.summary.id != acc.id
+            || acc.id.starts_with("claude:rt-")
+            || acc.id.starts_with("claude:hash-")
+        {
+            return Err(CoreError::Provider(
+                "cannot identify Claude session credentials after run".into(),
+            ));
+        }
+        ctx.store.update(|registry| {
+            let mut current = CredentialSessions::load(ctx.vault.as_ref(), &acc.id)?;
+            current.replace_if_unchanged(&selected.id, &secret, captured.secret)?;
+            current.save(ctx.vault.as_ref(), &acc.id, acc.provider)?;
+            if let Some(summary) = registry.accounts.iter_mut().find(|a| a.id == acc.id) {
+                summary.access_token_expires_at =
+                    current.selected().and_then(|s| s.access_token_expires_at);
+            }
+            Ok(())
+        })?;
+        maybe_auto_backup(ctx).await;
+        if !opts.share_history {
+            auth_switch_claude::session::save_private_history(&base_dir, &session_dir)?;
+        }
+    }
+    Ok(exit)
 }
 
 fn cmd_map(
@@ -1741,13 +1934,16 @@ fn apply_portable_bundle(ctx: &AppContext, bundle: PortableBundlePayload) -> Res
     Ok(n)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_accounts_individually(
+    store: &RegistryStore,
     accounts: &[&AccountSummary],
     vault: &dyn SecretVault,
     http: &reqwest::Client,
     url: &str,
     pin: &str,
     passphrase: &str,
+    force: bool,
 ) -> Result<usize> {
     let mut pairs = Vec::with_capacity(accounts.len());
     for acc in accounts {
@@ -1755,7 +1951,22 @@ async fn upload_accounts_individually(
             pairs.push(((*acc).clone(), secret));
         }
     }
-    upload_captured_accounts(http, url, pin, passphrase, &pairs).await
+    let settings = store.load()?.settings.backup;
+    let mut destinations = vec![(url.to_owned(), pin.to_owned())];
+    if settings.url.as_deref() == Some(url) {
+        if let Some(mirror) = settings.mirror_url {
+            destinations.push((mirror, mirror_pin(vault)?));
+        }
+    }
+    auth_switch_core::backup::upload_versioned_accounts(
+        http,
+        store.config_dir(),
+        &destinations,
+        passphrase,
+        &pairs,
+        force,
+    )
+    .await
 }
 
 pub(crate) async fn upload_configured_backup(
@@ -1773,7 +1984,17 @@ pub(crate) async fn upload_configured_backup(
         )
     })?;
     let accounts = reg.accounts_for(None);
-    upload_accounts_individually(&accounts, vault, http, url, &creds.pin, &creds.passphrase).await
+    upload_accounts_individually(
+        store,
+        &accounts,
+        vault,
+        http,
+        url,
+        &creds.pin,
+        &creds.passphrase,
+        false,
+    )
+    .await
 }
 
 pub(crate) async fn maybe_auto_backup_with(
@@ -1814,6 +2035,78 @@ async fn cmd_backup(
     json_mode: bool,
 ) -> Result<i32> {
     match action {
+        Some(BackupCmd::Mirror { url, pin_env }) => {
+            let url = validate_backup_url(&url)?.to_string();
+            let settings = ctx.store.load()?.settings.backup;
+            let primary = settings.url.ok_or_else(|| {
+                CoreError::InvalidArgument(
+                    "configure a primary endpoint with backup init first".into(),
+                )
+            })?;
+            if url.trim_end_matches('/') == primary.trim_end_matches('/') {
+                return Err(CoreError::InvalidArgument(
+                    "mirror must use a different endpoint".into(),
+                ));
+            }
+            let pin = resolve_secret_input(pin_env.as_deref(), "Mirror upload PIN: ", false)?;
+            list_remote_accounts(&ctx.http, &url, &pin).await?;
+            ctx.vault.set_secret(
+                MIRROR_PIN_KEY,
+                &auth_switch_core::provider::SecretBlob {
+                    provider: ProviderId::Claude,
+                    payload: serde_json::Value::String(pin),
+                },
+            )?;
+            ctx.store.update(|registry| {
+                registry.settings.backup.mirror_url = Some(url);
+                Ok(())
+            })?;
+            let count = upload_configured_backup(&ctx.store, ctx.vault.as_ref(), &ctx.http).await?;
+            println!("Configured mirror for {count} account(s).");
+            Ok(0)
+        }
+        Some(BackupCmd::History { selector, source }) => {
+            show_backup_history(ctx, &selector, provider_filter, source).await?;
+            Ok(0)
+        }
+        Some(BackupCmd::Download {
+            selector,
+            version,
+            source,
+            out,
+            passphrase_env,
+        }) => {
+            let (id, bytes) =
+                read_backup_version(ctx, &selector, provider_filter, &version, source, None)
+                    .await?;
+            let passphrase = version_passphrase(ctx, None, passphrase_env.as_deref())?;
+            let bundle = decrypt_account_version(&id, &bytes, &passphrase)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            println!("Saved encrypted backup to {}", out.display());
+            for entry in bundle.accounts {
+                let sessions = match entry.credential_sessions {
+                    Some(sessions) => sessions,
+                    None => CredentialSessions::decode(entry.secret)?,
+                };
+                for session in sessions.sessions() {
+                    let expiry = session
+                        .access_token_expires_at
+                        .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
+                        .map(|value| value.to_rfc3339());
+                    println!(
+                        "{} access token expiry {}",
+                        entry.summary.id,
+                        expiry.as_deref().unwrap_or("unknown")
+                    );
+                }
+            }
+            Ok(0)
+        }
         Some(BackupCmd::Init {
             url,
             pin,
@@ -1873,7 +2166,7 @@ async fn cmd_backup(
                 if auto_upload { "enabled" } else { "disabled" }
             );
             if ctx.store.load()?.accounts.is_empty() {
-                let captured = capture_active_accounts(ctx, None, None).await?;
+                let captured = capture_active_accounts(ctx, None, None, false).await?;
                 if captured == 0 {
                     println!(
                         "No active logins found yet; run `asw add` or `asw login` when ready."
@@ -1935,6 +2228,7 @@ async fn cmd_backup(
         }
         Some(BackupCmd::Delete {
             selector,
+            purge_history,
             url,
             pin,
             pin_env,
@@ -1947,9 +2241,42 @@ async fn cmd_backup(
                 true,
             )?;
             let remotes = list_remote_accounts(&ctx.http, &url, &pin).await?;
-            let target = resolve_remote_selector(&remotes, &selector, provider_filter)?;
-            delete_remote_account(&ctx.http, &url, &pin, &target.id).await?;
-            println!("Deleted remote backup for {}", target.id);
+            let id = match resolve_remote_selector(&remotes, &selector, provider_filter) {
+                Ok(target) => target.id.clone(),
+                Err(_) if purge_history => local_version_account(ctx, &selector, provider_filter)?,
+                Err(err) => return Err(err),
+            };
+            if purge_history {
+                use auth_switch_core::{
+                    backup::delete_account_backup_versions,
+                    backup_archive::{BackupUploadQueue, LocalBackupArchive},
+                };
+                let settings = ctx.store.load()?.settings.backup;
+                if settings.url.as_deref() != Some(url.as_str()) {
+                    return Err(CoreError::InvalidArgument(
+                        "purge history requires the configured primary endpoint".into(),
+                    ));
+                }
+                let mirror = settings
+                    .mirror_url
+                    .map(|endpoint| mirror_pin(ctx.vault.as_ref()).map(|pin| (endpoint, pin)))
+                    .transpose()?;
+                let queue =
+                    BackupUploadQueue::new(ctx.store.config_dir().join("backup-uploads.json"));
+                queue.purge_account(&id)?;
+                delete_remote_account(&ctx.http, &url, &pin, &id).await?;
+                delete_account_backup_versions(&ctx.http, &url, &pin, &id).await?;
+                if let Some((mirror, pin)) = mirror {
+                    delete_remote_account(&ctx.http, &mirror, &pin, &id).await?;
+                    delete_account_backup_versions(&ctx.http, &mirror, &pin, &id).await?;
+                }
+                LocalBackupArchive::new(ctx.store.config_dir().join("backup-history"))?
+                    .purge(&id)?;
+                println!("Purged archived backups for {id}");
+            } else {
+                delete_remote_account(&ctx.http, &url, &pin, &id).await?;
+                println!("Deleted latest remote backup for {id}");
+            }
             Ok(0)
         }
         Some(BackupCmd::Status) => {
@@ -1961,6 +2288,30 @@ async fn cmd_backup(
                 reg.settings.backup.auto_upload,
                 has_creds
             );
+            let archive = ctx.store.config_dir().join("backup-history");
+            let queue = auth_switch_core::backup_archive::BackupUploadQueue::new(
+                ctx.store.config_dir().join("backup-uploads.json"),
+            );
+            let pending = queue.pending()?;
+            println!(
+                "Local history: {} ({})",
+                archive.display(),
+                if archive.is_dir() { "present" } else { "empty" }
+            );
+            for (label, endpoint) in [
+                ("Primary", reg.settings.backup.url.as_deref()),
+                ("Mirror", reg.settings.backup.mirror_url.as_deref()),
+            ] {
+                if let Some(endpoint) = endpoint {
+                    let uploads = pending
+                        .iter()
+                        .filter(|upload| upload.endpoint == endpoint)
+                        .count();
+                    println!("{label}: {endpoint} ({uploads} pending)");
+                } else {
+                    println!("{label}: <not set>");
+                }
+            }
             Ok(0)
         }
         Some(BackupCmd::Disable { clear_credentials }) => {
@@ -1970,6 +2321,7 @@ async fn cmd_backup(
             })?;
             if clear_credentials {
                 delete_backup_credentials(ctx.vault.as_ref())?;
+                ctx.vault.delete_secret(MIRROR_PIN_KEY)?;
             }
             println!("Disabled automatic online backup.");
             Ok(0)
@@ -1991,12 +2343,14 @@ async fn cmd_backup(
                 reg.accounts_for(provider_filter)
             };
             let count = upload_accounts_individually(
+                &ctx.store,
                 &selected,
                 ctx.vault.as_ref(),
                 &ctx.http,
                 &url,
                 &pin,
                 &passphrase,
+                true,
             )
             .await?;
             if !quiet {
@@ -2129,6 +2483,145 @@ fn resolve_remote_selector<'a>(
     }
 }
 
+fn version_passphrase(
+    ctx: &AppContext,
+    explicit: Option<String>,
+    env: Option<&str>,
+) -> Result<String> {
+    if let Some(passphrase) = explicit {
+        return Ok(passphrase);
+    }
+    if let Some(env) = env {
+        return resolve_passphrase(Some(env), false);
+    }
+    if let Some(credentials) = get_backup_credentials(ctx.vault.as_ref())? {
+        return Ok(credentials.passphrase);
+    }
+    resolve_passphrase(None, false)
+}
+
+fn mirror_pin(vault: &dyn SecretVault) -> Result<String> {
+    vault
+        .get_secret(MIRROR_PIN_KEY)?
+        .and_then(|entry| entry.payload.as_str().map(str::to_owned))
+        .ok_or_else(|| CoreError::InvalidArgument("mirror PIN is not configured".into()))
+}
+
+fn version_endpoint(ctx: &AppContext, source: BackupSource) -> Result<(String, String)> {
+    match source {
+        BackupSource::Primary => resolve_url_and_pin(ctx, None, None, None, false),
+        BackupSource::Mirror => {
+            let url = ctx
+                .store
+                .load()?
+                .settings
+                .backup
+                .mirror_url
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument("backup mirror is not configured".into())
+                })?;
+            Ok((url, mirror_pin(ctx.vault.as_ref())?))
+        }
+        BackupSource::Local => unreachable!("local archive has no endpoint"),
+    }
+}
+
+fn local_version_account(
+    ctx: &AppContext,
+    selector: &str,
+    provider: Option<ProviderId>,
+) -> Result<String> {
+    if let Ok(account) = ctx.store.load()?.resolve_selector(selector, provider) {
+        return Ok(account.id.clone());
+    }
+    if let Some((prefix, id)) = selector.split_once(':') {
+        if !id.is_empty() && provider.is_none_or(|provider| provider.to_string() == prefix) {
+            return Ok(selector.to_owned());
+        }
+    }
+    Err(CoreError::InvalidArgument(
+        "local history requires a registered account or its full account ID".into(),
+    ))
+}
+
+async fn show_backup_history(
+    ctx: &AppContext,
+    selector: &str,
+    provider: Option<ProviderId>,
+    source: BackupSource,
+) -> Result<()> {
+    use auth_switch_core::{
+        backup::list_account_backup_versions, backup_archive::LocalBackupArchive,
+    };
+    if matches!(source, BackupSource::Local) {
+        let id = local_version_account(ctx, selector, provider)?;
+        print_json(
+            &LocalBackupArchive::new(ctx.store.config_dir().join("backup-history"))?.list(&id)?,
+        );
+    } else {
+        let (url, pin) = version_endpoint(ctx, source)?;
+        let accounts = list_remote_accounts(&ctx.http, &url, &pin).await?;
+        let id = resolve_version_account(ctx, &accounts, selector, provider)?;
+        print_json(&list_account_backup_versions(&ctx.http, &url, &pin, &id).await?);
+    }
+    Ok(())
+}
+
+async fn read_backup_version(
+    ctx: &AppContext,
+    selector: &str,
+    provider: Option<ProviderId>,
+    version: &str,
+    source: BackupSource,
+    endpoint: Option<(String, String)>,
+) -> Result<(String, Vec<u8>)> {
+    use auth_switch_core::{
+        backup::download_account_backup_version, backup_archive::LocalBackupArchive,
+    };
+    if matches!(source, BackupSource::Local) {
+        let id = local_version_account(ctx, selector, provider)?;
+        let bytes = LocalBackupArchive::new(ctx.store.config_dir().join("backup-history"))?
+            .read(&id, version)?;
+        return Ok((id, bytes));
+    }
+    let (url, pin) = match endpoint {
+        Some(endpoint) => endpoint,
+        None => version_endpoint(ctx, source)?,
+    };
+    let accounts = list_remote_accounts(&ctx.http, &url, &pin).await?;
+    let id = resolve_version_account(ctx, &accounts, selector, provider)?;
+    let bytes = download_account_backup_version(&ctx.http, &url, &pin, &id, version).await?;
+    Ok((id, bytes))
+}
+
+fn decrypt_account_version(
+    id: &str,
+    bytes: &[u8],
+    passphrase: &str,
+) -> Result<PortableBundlePayload> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|_| CoreError::InvalidArgument("backup bundle is not UTF-8".into()))?;
+    let bundle = decrypt_bundle_bytes(raw, passphrase)?;
+    if bundle.accounts.len() != 1 || bundle.accounts[0].summary.id != id {
+        return Err(CoreError::InvalidArgument(
+            "backup version belongs to a different account".into(),
+        ));
+    }
+    Ok(bundle)
+}
+
+fn resolve_version_account(
+    ctx: &AppContext,
+    accounts: &[RemoteAccountBackup],
+    selector: &str,
+    provider: Option<ProviderId>,
+) -> Result<String> {
+    match resolve_remote_selector(accounts, selector, provider) {
+        Ok(account) => Ok(account.id.clone()),
+        Err(error) => local_version_account(ctx, selector, provider).map_err(|_| error),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_restore(
     ctx: &AppContext,
@@ -2216,7 +2709,7 @@ async fn cmd_handoff(
     )?;
 
     if selector.is_none() && ctx.store.load()?.accounts.is_empty() {
-        let _ = capture_active_accounts(ctx, provider_filter, None).await?;
+        let _ = capture_active_accounts(ctx, provider_filter, None, false).await?;
     }
     let reg = ctx.store.load()?;
     let selected: Vec<AccountSummary> = if let Some(sel) = selector {
@@ -2252,12 +2745,14 @@ async fn cmd_handoff(
     // Upload per-account bundles before deleting anything locally.
     let refs: Vec<&AccountSummary> = selected.iter().collect();
     let uploaded = upload_accounts_individually(
+        &ctx.store,
         &refs,
         ctx.vault.as_ref(),
         &ctx.http,
         &url,
         &pin,
         &passphrase,
+        false,
     )
     .await?;
     if uploaded == 0 {
@@ -2343,7 +2838,7 @@ async fn cmd_decommission(
             true,
         )?);
         if ctx.store.load()?.accounts.is_empty() {
-            let _ = capture_active_accounts(ctx, None, None).await?;
+            let _ = capture_active_accounts(ctx, None, None, false).await?;
         }
     }
 
@@ -2359,11 +2854,11 @@ async fn cmd_decommission(
     if !yes && io::stdin().is_terminal() {
         let prompt = if let Some((ref url, _, _)) = backup_params {
             format!(
-                "Upload {} account(s) to {url} and PERMANENTLY remove all local credentials, config, and auth-switch? [y/N]: ",
+                "Upload {} account(s) to {url} and permanently remove local credentials, backup history, config, and auth-switch? Cloud history is retained. [y/N]: ",
                 accounts.len()
             )
         } else {
-            "PERMANENTLY remove all local credentials, config, and auth-switch WITHOUT backing up? [y/N]: "
+            "Permanently remove local credentials, backup history, config, and auth-switch without uploading? Cloud history is retained. [y/N]: "
                 .to_string()
         };
         let answer = prompt_line(&prompt)?;
@@ -2375,12 +2870,14 @@ async fn cmd_decommission(
 
     if let Some((url, pin, passphrase)) = backup_params {
         let uploaded = upload_accounts_individually(
+            &ctx.store,
             &accounts,
             ctx.vault.as_ref(),
             &ctx.http,
             &url,
             &pin,
             &passphrase,
+            false,
         )
         .await?;
         if uploaded == 0 {
@@ -2395,6 +2892,7 @@ async fn cmd_decommission(
         let _ = ctx.vault.delete_secret(&acc.id);
     }
     let _ = delete_backup_credentials(ctx.vault.as_ref());
+    let _ = ctx.vault.delete_secret(MIRROR_PIN_KEY);
     let _ = delete_keyring_probe();
 
     if !keep_live {

@@ -5,15 +5,18 @@ use std::sync::Arc;
 use auth_switch_antigravity::adapter::AntigravityAdapter;
 use auth_switch_claude::adapter::ClaudeAdapter;
 use auth_switch_codex::adapter::CodexAdapter;
-use auth_switch_core::backup::{upload_captured_accounts, validate_backup_url};
+use auth_switch_core::backup::{
+    upload_captured_accounts, upload_versioned_accounts, validate_backup_url,
+};
+use auth_switch_core::credential_sessions::CredentialSessions;
 use auth_switch_core::error::{CoreError, Result};
 use auth_switch_core::http::build_http_client;
-use auth_switch_core::provider::{AccountSummary, ProviderAdapter, SecretBlob};
+use auth_switch_core::provider::{AccountSummary, ProviderAdapter, ProviderId, SecretBlob};
 use auth_switch_core::providers_config::ProvidersConfig;
 use auth_switch_core::registry::RegistryStore;
 use auth_switch_core::vault::{
     delete_backup_credentials, delete_keyring_probe, get_backup_credentials, wipe_config_dirs,
-    HybridVault, SecretVault,
+    HybridVault, SecretVault, BACKUP_MIRROR_PIN_KEY,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -125,6 +128,7 @@ async fn run() -> Result<i32> {
 
     // Load existing asw config/vault only if already present on disk.
     let mut existing_url: Option<String> = None;
+    let mut mirror_url: Option<String> = None;
     let mut existing_creds = None;
     let mut existing_vault: Option<HybridVault> = None;
     let mut merged: HashMap<String, (AccountSummary, SecretBlob)> = HashMap::new();
@@ -133,6 +137,7 @@ async fn run() -> Result<i32> {
         let store = RegistryStore::new(config_dir.clone());
         let reg = store.load()?;
         existing_url = reg.settings.backup.url.clone();
+        mirror_url = reg.settings.backup.mirror_url.clone();
         let vault = HybridVault::open(&config_dir)?;
         existing_creds = get_backup_credentials(&vault)?;
         for acc in reg.accounts {
@@ -181,9 +186,20 @@ async fn run() -> Result<i32> {
         None
     };
 
-    // Capture live CLI logins in memory without writing anything to config_dir.
+    // Reconcile live Claude credentials before disposing of the original vault.
     for adapter in &adapters {
         if let Some(cap) = adapter.capture_active().await? {
+            if cap.summary.provider == ProviderId::Claude && !opts.skip_backup {
+                if let Some((summary, secret)) = merged.get_mut(&cap.summary.id) {
+                    let mut sessions = CredentialSessions::decode(secret.clone())?;
+                    sessions
+                        .capture_live_claude(cap.secret, cap.summary.access_token_expires_at)?;
+                    summary.access_token_expires_at =
+                        sessions.selected().and_then(|s| s.access_token_expires_at);
+                    *secret = sessions.to_secret(ProviderId::Claude)?;
+                    continue;
+                }
+            }
             merged.insert(cap.summary.id.clone(), (cap.summary, cap.secret));
         }
     }
@@ -214,7 +230,37 @@ async fn run() -> Result<i32> {
     }
 
     if let Some((url, pin, passphrase)) = backup_params {
-        let uploaded = upload_captured_accounts(&http, &url, &pin, &passphrase, &accounts).await?;
+        let mut destinations = vec![(url.clone(), pin)];
+        if existing_url.as_deref() == Some(url.as_str()) {
+            if let (Some(endpoint), Some(vault)) = (mirror_url, existing_vault.as_ref()) {
+                let pin = vault
+                    .get_secret(BACKUP_MIRROR_PIN_KEY)?
+                    .and_then(|secret| secret.payload.as_str().map(str::to_owned))
+                    .ok_or_else(|| {
+                        CoreError::InvalidArgument("backup mirror PIN is not configured".into())
+                    })?;
+                destinations.push((endpoint, pin));
+            }
+        }
+        let uploaded = if has_existing_reg {
+            upload_versioned_accounts(
+                &http,
+                &config_dir,
+                &destinations,
+                &passphrase,
+                &accounts,
+                true,
+            )
+            .await?
+        } else {
+            upload_captured_accounts(&http, &url, &destinations[0].1, &passphrase, &accounts)
+                .await?
+        };
+        if uploaded != accounts.len() {
+            return Err(CoreError::Provider(
+                "backup coverage is incomplete; local credentials were preserved".into(),
+            ));
+        }
         println!("Backed up {uploaded} account(s) to {url}.");
     }
 
@@ -223,6 +269,7 @@ async fn run() -> Result<i32> {
             let _ = vault.delete_secret(&acc.id);
         }
         let _ = delete_backup_credentials(vault);
+        let _ = vault.delete_secret(BACKUP_MIRROR_PIN_KEY);
         let _ = delete_keyring_probe();
     }
 
