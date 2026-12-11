@@ -5,6 +5,68 @@ fn asw_bin() -> &'static str {
 }
 
 #[test]
+fn claude_switch_rejects_stale_and_unverified_rotated_live_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let claude = home.join(".claude");
+    let asw = dir.path().join("asw");
+    std::fs::create_dir_all(&claude).unwrap();
+    let live = claude.join(".credentials.json");
+    std::fs::write(
+        claude.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"synthetic-user"}}"#,
+    )
+    .unwrap();
+    std::fs::write(&live, r#"{"claudeAiOauth":{"accessToken":"new","refreshToken":"original","expiresAt":2000000000000}}"#).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(asw_bin())
+            .args(args)
+            .env("AUTH_SWITCH_HOME", &asw)
+            .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+            .env("CLAUDE_CONFIG_DIR", &claude)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("APPDATA", &home)
+            .env("LOCALAPPDATA", &home)
+            .output()
+            .unwrap()
+    };
+    let add = run(&["add", "-p", "claude", "--alias", "personal"]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let saved = std::fs::read(asw.join("vault.enc")).unwrap();
+    for (credentials, expected_error) in [
+        (
+            r#"{"claudeAiOauth":{"accessToken":"old","refreshToken":"original","expiresAt":1900000000000}}"#,
+            "cannot determine whether live Claude credentials are newer",
+        ),
+        (
+            r#"{"claudeAiOauth":{"accessToken":"rotated","refreshToken":"different","expiresAt":2100000000000}}"#,
+            "session lineage cannot be verified",
+        ),
+    ] {
+        std::fs::write(&live, credentials).unwrap();
+        let switch = run(&["switch", "-p", "claude", "personal"]);
+        assert!(!switch.status.success());
+        assert!(
+            String::from_utf8_lossy(&switch.stderr).contains(expected_error),
+            "{}",
+            String::from_utf8_lossy(&switch.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), credentials);
+        assert_eq!(std::fs::read(asw.join("vault.enc")).unwrap(), saved);
+        let capture = run(&["add", "-p", "claude"]);
+        assert!(!capture.status.success());
+        assert!(String::from_utf8_lossy(&capture.stderr).contains(expected_error));
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), credentials);
+        assert_eq!(std::fs::read(asw.join("vault.enc")).unwrap(), saved);
+    }
+}
+
+#[test]
 fn cli_help_and_completion_work() {
     let out = Command::new(asw_bin())
         .arg("--help")
@@ -536,7 +598,7 @@ async fn cli_backup_init_auto_upload_and_restore() {
         assert!(!uploaded_text.contains("rt-cl-secret"));
     }
 
-    // 2. Subsequent `asw add --alias personal` updates alias and auto-uploads updated metadata
+    // 2. Capture a distinct login and auto-upload updated metadata
     std::fs::write(
         claude_dir.join(".credentials.json"),
         r#"{"claudeAiOauth":{"accessToken":"another-access","refreshToken":"another-refresh","expiresAt":1700000000000,"subscriptionType":"max"}}"#,
@@ -544,7 +606,14 @@ async fn cli_backup_init_auto_upload_and_restore() {
     .unwrap();
     store.lock().unwrap().clear();
     let add_out = Command::new(asw_bin())
-        .args(["add", "-p", "claude", "--alias", "personal"])
+        .args([
+            "add",
+            "-p",
+            "claude",
+            "--alias",
+            "personal",
+            "--new-session",
+        ])
         .env("AUTH_SWITCH_HOME", &asw_home)
         .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
         .env("AGY_AUTH_STORAGE", "file")

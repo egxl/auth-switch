@@ -215,11 +215,16 @@ pub async fn run_tui(
                     KeyCode::Enter => {
                         if let Some(acc) = state.selected_account() {
                             match selected_secret(vault.as_ref(), &acc.id) {
-                                Ok(Some(sec)) => {
+                                Ok(Some(_sec)) => {
                                     if let Some(adapter) = adapters.get(&acc.provider) {
-                                        match adapter
-                                            .apply_active(&acc, &sec, &SwitchOptions::default())
-                                            .await
+                                        match crate::cli::switch_preserving_claude(
+                                            &store,
+                                            vault.as_ref(),
+                                            adapter.as_ref(),
+                                            &acc,
+                                            &SwitchOptions::default(),
+                                        )
+                                        .await
                                         {
                                             Ok(effect) => {
                                                 let _ = store.update(|r| {

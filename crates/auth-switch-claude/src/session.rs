@@ -97,6 +97,29 @@ pub fn prepare_claude_session(
     })
 }
 
+/// Keep account-private history stable while credentials live in an isolated run directory.
+pub fn prepare_private_history(account_dir: &Path, run_dir: &Path) -> Result<()> {
+    let projects = account_dir.join("projects");
+    std::fs::create_dir_all(&projects)?;
+    link_dir(&projects, &run_dir.join("projects"))?;
+    let history = account_dir.join("history.jsonl");
+    if history.exists() {
+        std::fs::copy(history, run_dir.join("history.jsonl"))?;
+    }
+    Ok(())
+}
+
+pub fn save_private_history(account_dir: &Path, run_dir: &Path) -> Result<()> {
+    let history = run_dir.join("history.jsonl");
+    if history.exists() {
+        auth_switch_core::vault::write_private_file(
+            &account_dir.join("history.jsonl"),
+            &std::fs::read(history)?,
+        )?;
+    }
+    Ok(())
+}
+
 fn link_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {

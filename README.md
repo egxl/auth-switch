@@ -35,17 +35,34 @@ asw switch -p codex work  # Switch active Codex account
 asw auto                  # Watch and auto-rotate before rate limits
 asw backup init --url <endpoint>  # Configure auto-backup and upload each account
 asw backup list                   # List per-account backups stored on the server
+asw backup mirror --url <endpoint> # Configure an independent cloud copy
+asw backup history <account> --source local
+asw backup download <account> --version <id> --source mirror --out recovery.aswb
 asw handoff [selector]            # Back up online, then wipe local credentials
 asw decommission                  # Back up, wipe all local data/CLI logins, and uninstall asw
 asw restore [selector]            # Restore one or all accounts on a new device
 asw sessions list <account>       # Show login sessions and access token expiry
 ```
 
+Configured backups save an encrypted local history and upload the same versions
+to the primary endpoint and optional mirror. Use `asw backup status` to check for
+pending cloud uploads. History supports `local`, `primary`, and `mirror` sources.
+Use the full account ID to find history after removing an account.
+
+`asw restore <account> --version <id> --source primary` merges missing sessions
+without changing the active login or requesting a token refresh. Use
+`--passphrase-env` with an older snapshot encrypted under a previous passphrase.
+A historical refresh token may already have been rotated by the provider.
+Removing an account locally keeps backup history. To remove its backups across
+the configured destinations, use `asw backup delete <account> --purge-history`.
+
 ## Saved login sessions
 
 `asw add` and `asw login` save credentials under the account. A distinct login
 adds a session and becomes the selected session. Restore adds missing sessions
 while preserving local credentials and the current selection.
+For a distinct Claude login created outside Auth Switch, use
+`asw add -p claude --new-session` to capture it explicitly.
 
 ```bash
 asw sessions list work

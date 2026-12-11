@@ -43,15 +43,16 @@ impl CredentialSessions {
     }
 
     pub fn save(&self, vault: &dyn SecretVault, id: &str, provider: ProviderId) -> Result<()> {
+        vault.set_secret(id, &self.to_secret(provider)?)
+    }
+
+    pub fn to_secret(&self, provider: ProviderId) -> Result<SecretBlob> {
         let mut payload = serde_json::Map::new();
         payload.insert(SESSION_KEY.into(), serde_json::to_value(self)?);
-        vault.set_secret(
-            id,
-            &SecretBlob {
-                provider,
-                payload: payload.into(),
-            },
-        )
+        Ok(SecretBlob {
+            provider,
+            payload: payload.into(),
+        })
     }
 
     pub fn from_secret(secret: SecretBlob) -> Self {
@@ -72,6 +73,20 @@ impl CredentialSessions {
 
     pub fn session_mut(&mut self, id: &str) -> Option<&mut CredentialSession> {
         self.sessions.iter_mut().find(|session| session.id == id)
+    }
+
+    pub fn replace_if_unchanged(
+        &mut self,
+        id: &str,
+        expected: &SecretBlob,
+        replacement: SecretBlob,
+    ) -> Result<()> {
+        let saved = self.session_mut(id)
+            .filter(|s| s.secret.provider == expected.provider && s.secret.payload == expected.payload)
+            .ok_or_else(|| CoreError::Provider("Claude session changed concurrently; refreshed credentials remain in session directory".into()))?;
+        saved.access_token_expires_at = access_expiry(&replacement);
+        saved.secret = replacement;
+        Ok(())
     }
 
     pub fn capture(&mut self, secret: SecretBlob, expires_at: Option<i64>) {
@@ -98,6 +113,65 @@ impl CredentialSessions {
             access_token_expires_at: expires_at,
             secret,
         });
+    }
+
+    /// Capture an active Claude login whose refresh token may have rotated outside us.
+    /// A changed token cannot identify a session when multiple logins are saved.
+    pub fn capture_live_claude(
+        &mut self,
+        secret: SecretBlob,
+        expires_at: Option<i64>,
+    ) -> Result<()> {
+        let matches = self
+            .sessions
+            .iter()
+            .filter(|s| same_login(&s.secret, &secret))
+            .count();
+        if matches > 1 {
+            return Err(CoreError::Provider(
+                "ambiguous Claude credential session".into(),
+            ));
+        }
+        if let Some(existing) = self
+            .sessions
+            .iter()
+            .find(|s| same_login(&s.secret, &secret))
+        {
+            if existing.secret.payload != secret.payload
+                && !matches!((existing.access_token_expires_at, expires_at.or_else(|| access_expiry(&secret))), (Some(old), Some(new)) if new > old)
+            {
+                return Err(CoreError::Provider(
+                    "cannot determine whether live Claude credentials are newer".into(),
+                ));
+            }
+        }
+        if matches == 1 || self.sessions.is_empty() {
+            self.capture(secret, expires_at);
+            return Ok(());
+        }
+        Err(CoreError::Provider(
+            "Claude refresh token changed; its session lineage cannot be verified".into(),
+        ))
+    }
+
+    /// Explicitly add a distinct login without replacing a tracked credential.
+    pub fn capture_new_session(
+        &mut self,
+        secret: SecretBlob,
+        expires_at: Option<i64>,
+    ) -> Result<()> {
+        let id = fingerprint(&secret);
+        if self
+            .sessions
+            .iter()
+            .any(|s| s.id == id || same_login(&s.secret, &secret))
+        {
+            return Err(CoreError::Provider(
+                "credential already belongs to a saved session".into(),
+            ));
+        }
+        self.capture(secret, expires_at);
+        Ok(())
     }
 
     pub fn merge(&mut self, incoming: Self) {

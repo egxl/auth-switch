@@ -199,6 +199,8 @@ pub struct ActiveIdentity {
 #[derive(Debug, Clone, Default)]
 pub struct SwitchOptions {
     pub no_restart_daemon: bool,
+    /// Expected live credentials captured before a guarded switch; outer None disables checking.
+    pub expected_live: Option<Option<SecretBlob>>,
 }
 
 #[derive(Debug, Clone, Default)]
