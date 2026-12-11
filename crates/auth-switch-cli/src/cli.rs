@@ -478,10 +478,10 @@ pub async fn run_cli_from_env() -> i32 {
         let mut rewritten = vec![raw_args[0].clone(), "switch".into(), "-".into()];
         rewritten.extend_from_slice(&raw_args[2..]);
         let cli = Cli::parse_from(rewritten);
-        return Box::pin(dispatch(cli)).await;
+        return dispatch(cli).await;
     }
     let cli = Cli::parse_from(raw_args);
-    Box::pin(dispatch(cli)).await
+    dispatch(cli).await
 }
 
 async fn dispatch(cli: Cli) -> i32 {
@@ -501,8 +501,7 @@ async fn dispatch(cli: Cli) -> i32 {
         .await
         .map_err(|err| CoreError::Provider(format!("completion generation failed: {err}")))
     } else {
-        // Keep the command state off the Windows main thread's stack.
-        Box::pin(execute(cli)).await
+        execute(cli).await
     };
     match result {
         Ok(code) => code,
