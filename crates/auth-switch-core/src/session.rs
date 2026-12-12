@@ -31,6 +31,19 @@ impl SessionManager {
         self.sessions_root.join(sanitized)
     }
 
+    pub fn lock_operation(&self, key: &str) -> Result<std::fs::File> {
+        let dir = self.session_dir_for(key);
+        std::fs::create_dir_all(&dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(".operation.lock"))?;
+        lock.lock_exclusive()?;
+        Ok(lock)
+    }
+
     /// Hold this guard for the complete lifetime of a managed run.
     pub fn lock_account_run(&self, account_id: &str) -> Result<std::fs::File> {
         let dir = self.session_dir_for(account_id);

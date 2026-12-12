@@ -81,9 +81,14 @@ impl CredentialSessions {
         expected: &SecretBlob,
         replacement: SecretBlob,
     ) -> Result<()> {
-        let saved = self.session_mut(id)
-            .filter(|s| s.secret.provider == expected.provider && s.secret.payload == expected.payload)
-            .ok_or_else(|| CoreError::Provider("Claude session changed concurrently; refreshed credentials remain in session directory".into()))?;
+        let saved = self
+            .session_mut(id)
+            .filter(|s| {
+                s.secret.provider == expected.provider && s.secret.payload == expected.payload
+            })
+            .ok_or_else(|| {
+                CoreError::Provider("credential session changed concurrently; retry".into())
+            })?;
         saved.access_token_expires_at = access_expiry(&replacement);
         saved.secret = replacement;
         Ok(())

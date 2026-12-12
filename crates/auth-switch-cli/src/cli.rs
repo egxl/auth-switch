@@ -809,6 +809,15 @@ pub(crate) struct FetchUsageOutcome {
     pub secret_refreshed: bool,
 }
 
+async fn operation_lock(store: &RegistryStore, key: String) -> Result<std::fs::File> {
+    let dir = store.config_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        auth_switch_core::session::SessionManager::new(&dir).lock_operation(&key)
+    })
+    .await
+    .map_err(|err| CoreError::Provider(format!("lock task failed: {err}")))?
+}
+
 pub(crate) async fn fetch_account_usage(
     store: &RegistryStore,
     vault: &dyn SecretVault,
@@ -816,35 +825,36 @@ pub(crate) async fn fetch_account_usage(
     account: &AccountSummary,
     skip_api: bool,
 ) -> Result<Option<FetchUsageOutcome>> {
+    let lock = operation_lock(store, format!("refresh-{}", account.id)).await?;
     let sessions = CredentialSessions::load(vault, &account.id)?;
-    let Some(session) = sessions.selected() else {
+    let Some(session) = sessions.selected().cloned() else {
         return Ok(None);
     };
     let mut secret = session.secret.clone();
     let mut secret_refreshed = false;
     if account.provider == ProviderId::Antigravity && !skip_api {
         if let Some(refreshed) = adapter.refresh_secret(account, &secret).await? {
-            secret_refreshed = store.update(|registry| {
+            let selected = store.update(|registry| {
                 let mut current = CredentialSessions::load(vault, &account.id)?;
-                let Some(saved) = current
-                    .session_mut(&session.id)
-                    .filter(|saved| saved.secret.payload == session.secret.payload)
-                else {
-                    return Ok(false);
-                };
-                saved.access_token_expires_at = access_expiry(&refreshed);
-                saved.secret = refreshed.clone();
+                let selected = current.selected().map(|s| &s.id) == Some(&session.id);
+                current.replace_if_unchanged(&session.id, &session.secret, refreshed.clone())?;
                 current.save(vault, &account.id, account.provider)?;
                 if let Some(summary) = registry.accounts.iter_mut().find(|a| a.id == account.id) {
-                    summary.access_token_expires_at = current
-                        .selected()
-                        .and_then(|selected| selected.access_token_expires_at);
+                    summary.access_token_expires_at =
+                        current.selected().and_then(|s| s.access_token_expires_at);
                 }
-                Ok(true)
+                Ok(selected)
             })?;
+            if !selected {
+                return Err(CoreError::Provider(
+                    "selected session changed during refresh; retry".into(),
+                ));
+            }
             secret = refreshed;
+            secret_refreshed = true;
         }
     }
+    drop(lock);
     let snapshot = adapter.fetch_usage(account, &secret, skip_api).await?;
     Ok(Some(FetchUsageOutcome {
         snapshot,
@@ -1029,13 +1039,16 @@ fn save_captured_session(
     Ok(account)
 }
 
-pub(crate) async fn switch_preserving_claude(
+pub(crate) async fn switch_account(
     store: &RegistryStore,
     vault: &dyn SecretVault,
     adapter: &dyn ProviderAdapter,
     target: &AccountSummary,
     opts: &SwitchOptions,
 ) -> Result<auth_switch_core::provider::SwitchEffect> {
+    let _switch_lock = operation_lock(store, format!("switch-{}", target.provider)).await?;
+    let _refresh_lock = operation_lock(store, format!("refresh-{}", target.id)).await?;
+    let active_before = store.load()?.active.get(&target.provider).cloned();
     let mut guarded_opts = opts.clone();
     if target.provider == ProviderId::Claude {
         let active = store.load()?.active.get(&ProviderId::Claude).cloned();
@@ -1069,9 +1082,95 @@ pub(crate) async fn switch_preserving_claude(
             })?;
         }
     }
-    let secret = selected_secret(vault, &target.id)?
+    let sessions = CredentialSessions::load(vault, &target.id)?;
+    let session = sessions
+        .selected()
+        .cloned()
         .ok_or_else(|| CoreError::Vault(format!("missing secret for {}", target.id)))?;
-    adapter.apply_active(target, &secret, &guarded_opts).await
+    let mut secret = session.secret.clone();
+    if matches!(
+        target.provider,
+        ProviderId::Claude | ProviderId::Antigravity
+    ) && target.auth_mode == auth_switch_core::provider::AuthMode::OAuth
+        && (target.provider != ProviderId::Claude
+            || secret
+                .payload
+                .pointer("/credentials_json/claudeAiOauth")
+                .is_some())
+        && access_expiry(&secret)
+            .or(session.access_token_expires_at)
+            .is_some_and(|expiry| expiry <= Utc::now().timestamp())
+    {
+        let refreshed = adapter
+            .refresh_secret(target, &secret)
+            .await
+            .map_err(|err| {
+                let guidance = if matches!(err, CoreError::OAuthRejected(_)) {
+                    "The saved login was rejected; capture a fresh login."
+                } else {
+                    "Retry the switch when the service is available."
+                };
+                CoreError::Provider(format!("OAuth refresh failed: {err}. {guidance}"))
+            })?
+            .ok_or_else(|| {
+                CoreError::Provider(
+                    "Expired login cannot be refreshed; capture a fresh login".into(),
+                )
+            })?;
+        let token = match target.provider {
+            ProviderId::Claude => refreshed
+                .payload
+                .pointer("/credentials_json/claudeAiOauth/accessToken"),
+            ProviderId::Antigravity => refreshed.payload.pointer("/token_file/token/access_token"),
+            _ => None,
+        }
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+        if token.is_none()
+            || !access_expiry(&refreshed).is_some_and(|expiry| expiry > Utc::now().timestamp())
+        {
+            return Err(CoreError::Provider(
+                "OAuth refresh returned an unusable token; retry or capture a fresh login".into(),
+            ));
+        }
+        let selected = store.update(|reg| {
+            let mut current = CredentialSessions::load(vault, &target.id)?;
+            let selected = current.selected().map(|s| &s.id) == Some(&session.id);
+            current.replace_if_unchanged(&session.id, &session.secret, refreshed.clone())?;
+            current.save(vault, &target.id, target.provider)?;
+            if let Some(account) = reg.accounts.iter_mut().find(|a| a.id == target.id) {
+                account.access_token_expires_at =
+                    current.selected().and_then(|s| s.access_token_expires_at);
+            }
+            Ok(selected)
+        })?;
+        if !selected {
+            return Err(CoreError::Provider(
+                "selected session changed during refresh; retry".into(),
+            ));
+        }
+        secret = refreshed;
+    }
+    if store.load()?.active.get(&target.provider).cloned() != active_before {
+        return Err(CoreError::Provider(
+            "active account changed during switch; retry".into(),
+        ));
+    }
+    let current = CredentialSessions::load(vault, &target.id)?;
+    if !current
+        .selected()
+        .is_some_and(|s| s.id == session.id && s.secret.payload == secret.payload)
+    {
+        return Err(CoreError::Provider(
+            "selected credentials changed during switch; retry".into(),
+        ));
+    }
+    let effect = adapter.apply_active(target, &secret, &guarded_opts).await?;
+    store.update(|reg| {
+        reg.set_active(target.provider, target.id.clone());
+        Ok(())
+    })?;
+    Ok(effect)
 }
 
 async fn cmd_sessions(
@@ -1131,8 +1230,20 @@ async fn cmd_sessions(
         }
         return Ok(0);
     }
+    let account_id = ctx
+        .store
+        .load()?
+        .resolve_selector(selector, provider)?
+        .id
+        .clone();
+    let _lock = operation_lock(&ctx.store, format!("refresh-{account_id}")).await?;
     ctx.store.update(|registry| {
         let account = registry.resolve_selector(selector, provider)?;
+        if account.id != account_id {
+            return Err(CoreError::Provider(
+                "account changed while waiting for session lock; retry".into(),
+            ));
+        }
         let id = account.id.clone();
         let provider = account.provider;
         let mut sessions = CredentialSessions::load(ctx.vault.as_ref(), &id)?;
@@ -1274,7 +1385,7 @@ async fn cmd_switch(
         .get(&target.provider)
         .ok_or_else(|| CoreError::Unsupported(target.provider.to_string()))?;
 
-    let effect = switch_preserving_claude(
+    let effect = switch_account(
         &ctx.store,
         ctx.vault.as_ref(),
         adapter.as_ref(),
@@ -1285,11 +1396,6 @@ async fn cmd_switch(
         },
     )
     .await?;
-
-    ctx.store.update(|r| {
-        r.set_active(target.provider, target.id.clone());
-        Ok(())
-    })?;
 
     if let Some(message) = &effect.message {
         eprintln!("{message}");
@@ -1465,7 +1571,7 @@ async fn cmd_auto(
                 if !dry_run {
                     if let Some(adapter) = ctx.adapters.get(&pid) {
                         let target = reg.resolve_selector(to_id, Some(pid))?;
-                        let effect = switch_preserving_claude(
+                        let effect = switch_account(
                             &ctx.store,
                             ctx.vault.as_ref(),
                             adapter.as_ref(),
@@ -1476,10 +1582,6 @@ async fn cmd_auto(
                         if let Some(message) = &effect.message {
                             eprintln!("{message}");
                         }
-                        ctx.store.update(|r| {
-                            r.set_active(pid, to_id.clone());
-                            Ok(())
-                        })?;
                         state.last_switch_at.insert(pid, now);
                         should_backup = true;
                     }

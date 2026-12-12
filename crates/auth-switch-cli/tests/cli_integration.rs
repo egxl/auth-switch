@@ -1045,3 +1045,177 @@ async fn cli_decommission_uploads_wipes_config_and_removes_binaries() {
         "dedicated auth-switch install folder should be removed"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_renews_expired_sessions_and_preserves_active_on_rejection() {
+    use serde_json::{json, Value};
+    use std::fs;
+    use wiremock::{
+        matchers::{body_string_contains, method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    for (provider, rejected) in [
+        ("claude", false),
+        ("agy", false),
+        ("claude", true),
+        ("agy", true),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh-a"))
+            .respond_with(if rejected {
+                ResponseTemplate::new(400).set_body_json(json!({"error":"invalid_grant"}))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token":"renewed", "refresh_token":"rotated", "expires_in":3600
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = temp.path().join("asw");
+        let claude = home.join(".claude");
+        let token = home.join("agy-token");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("providers.toml"), format!("[claude]\noauth_token_url = \"{0}/token\"\n[antigravity]\noauth_token_url = \"{0}/token\"\n", server.uri())).unwrap();
+        let run = |args: &[&str]| {
+            Command::new(asw_bin())
+                .args(args)
+                .env("AUTH_SWITCH_HOME", &config)
+                .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
+                .env("AGY_AUTH_STORAGE", "file")
+                .env("AGY_AUTH_AGY_TOKEN_FILE", &token)
+                .env("AGY_AUTH_AGY_SETTINGS_FILE", home.join("settings.json"))
+                .env("AGY_AUTH_CLIENT_ID", "mock")
+                .env("AGY_AUTH_CLIENT_SECRET", "mock")
+                .env("CLAUDE_CONFIG_DIR", &claude)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("APPDATA", &home)
+                .env("LOCALAPPDATA", &home)
+                .output()
+                .unwrap()
+        };
+        let capture = |name: &str| {
+            if provider == "claude" {
+                fs::write(
+                    claude.join(".claude.json"),
+                    json!({"oauthAccount":{"accountUuid":name}}).to_string(),
+                )
+                .unwrap();
+                fs::write(claude.join(".credentials.json"), json!({"claudeAiOauth":{"accessToken":name,"refreshToken":format!("refresh-{name}"),"expiresAt":4102444800000i64}}).to_string()).unwrap();
+            } else {
+                fs::write(&token, json!({"token":{"access_token":name,"refresh_token":format!("refresh-{name}"),"expiry":"2100-01-01T00:00:00Z"},"id_token_email":format!("{name}@example.test")}).to_string()).unwrap();
+            }
+            let out = run(&["add", "-p", provider, "--alias", name]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        capture("b");
+        capture("a");
+        let out = run(&["switch", "-p", provider, "b"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let registry: auth_switch_core::registry::Registry =
+            serde_json::from_slice(&fs::read(config.join("registry.json")).unwrap()).unwrap();
+        let pid = if provider == "claude" {
+            auth_switch_core::provider::ProviderId::Claude
+        } else {
+            auth_switch_core::provider::ProviderId::Antigravity
+        };
+        let account_id = &registry.previous_active[&pid];
+        let vault = auth_switch_core::vault::EncryptedFileVault::new(
+            config.join("vault.enc"),
+            auth_switch_core::vault::EncryptedFileVault::default_passphrase_for_dir(&config)
+                .unwrap(),
+        );
+        let mut sessions =
+            auth_switch_core::credential_sessions::CredentialSessions::load(&vault, account_id)
+                .unwrap();
+        let session_id = sessions.selected().unwrap().id.clone();
+        let saved = sessions.session_mut(&session_id).unwrap();
+        saved.label = Some("saved session".into());
+        saved.access_token_expires_at = Some(946684800);
+        if provider == "claude" {
+            saved.secret.payload["credentials_json"]["claudeAiOauth"]["expiresAt"] =
+                json!(946684800000i64);
+        } else {
+            saved.secret.payload["token_file"]["token"]["expiry"] = json!("2000-01-01T00:00:00Z");
+        }
+        sessions.save(&vault, account_id, pid).unwrap();
+        let live_path = if provider == "claude" {
+            claude.join(".credentials.json")
+        } else {
+            token.clone()
+        };
+        let before_live = fs::read(&live_path).unwrap();
+        let before_registry: Value =
+            serde_json::from_slice(&fs::read(config.join("registry.json")).unwrap()).unwrap();
+        let out = run(&["switch", "-p", provider, "-"]);
+        if rejected {
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("fresh login"));
+            assert_eq!(fs::read(&live_path).unwrap(), before_live);
+            let after: Value =
+                serde_json::from_slice(&fs::read(config.join("registry.json")).unwrap()).unwrap();
+            assert_eq!(after["active"], before_registry["active"]);
+            assert_eq!(after["previous_active"], before_registry["previous_active"]);
+            continue;
+        }
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let live: Value = serde_json::from_slice(
+            &fs::read(if provider == "claude" {
+                claude.join(".credentials.json")
+            } else {
+                token.clone()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let (access, refresh) = if provider == "claude" {
+            (
+                &live["claudeAiOauth"]["accessToken"],
+                &live["claudeAiOauth"]["refreshToken"],
+            )
+        } else {
+            (
+                &live["token"]["access_token"],
+                &live["token"]["refresh_token"],
+            )
+        };
+        assert_eq!(access, "renewed");
+        assert_eq!(refresh, "rotated");
+        let saved =
+            auth_switch_core::credential_sessions::CredentialSessions::load(&vault, account_id)
+                .unwrap();
+        assert_eq!(saved.selected().unwrap().id, session_id);
+        assert_eq!(
+            saved.selected().unwrap().label.as_deref(),
+            Some("saved session")
+        );
+
+        for name in ["b", "a"] {
+            let out = run(&["switch", "-p", provider, name]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}

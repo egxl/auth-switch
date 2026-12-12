@@ -40,6 +40,9 @@ pub enum CoreError {
     #[error("external command '{cmd}' failed: {message}")]
     CommandFailed { cmd: String, message: String },
 
+    #[error("OAuth refresh rejected: {0}")]
+    OAuthRejected(String),
+
     #[error("provider error: {0}")]
     Provider(String),
 }

@@ -217,7 +217,7 @@ pub async fn run_tui(
                             match selected_secret(vault.as_ref(), &acc.id) {
                                 Ok(Some(_sec)) => {
                                     if let Some(adapter) = adapters.get(&acc.provider) {
-                                        match crate::cli::switch_preserving_claude(
+                                        match crate::cli::switch_account(
                                             &store,
                                             vault.as_ref(),
                                             adapter.as_ref(),
@@ -227,10 +227,6 @@ pub async fn run_tui(
                                         .await
                                         {
                                             Ok(effect) => {
-                                                let _ = store.update(|r| {
-                                                    r.set_active(acc.provider, acc.id.clone());
-                                                    Ok(())
-                                                });
                                                 state
                                                     .active_ids
                                                     .insert(acc.provider, acc.id.clone());

@@ -170,8 +170,7 @@ impl ProviderAdapter for AntigravityAdapter {
         if skip_api {
             return Ok(UsageSnapshot::default());
         }
-        let mut payload = AgySecretPayload::from_secret(secret)?;
-        self.refresh(&mut payload.token_file).await?;
+        let payload = AgySecretPayload::from_secret(secret)?;
         if nonempty(&payload.token_file.token.access_token).is_none() {
             return Err(CoreError::Provider(
                 "Antigravity usage requires an access token".into(),

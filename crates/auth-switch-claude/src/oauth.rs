@@ -55,12 +55,35 @@ impl RefreshGate {
 
         if !resp.status().is_success() {
             let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_default();
+            let rejected = body.get("error").and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("type").and_then(|v| v.as_str()))
+            }) == Some("invalid_grant");
+            if status.as_u16() == 401 || (status.as_u16() == 400 && rejected) {
+                return Err(CoreError::OAuthRejected(format!("Claude HTTP {status}")));
+            }
             return Err(CoreError::Provider(format!(
                 "Claude OAuth refresh failed with HTTP {status}"
             )));
         }
 
         let token_resp: Value = resp.json().await?;
+        let access = token_resp
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let expiry = token_resp
+            .get("expires_in")
+            .and_then(|v| v.as_i64())
+            .filter(|n| *n > 0)
+            .and_then(|n| Utc::now().timestamp().checked_add(n))
+            .and_then(|n| n.checked_mul(1000));
+        let (Some(access), Some(expiry)) = (access, expiry) else {
+            return Err(CoreError::Provider(
+                "Claude OAuth response omitted a usable access token or expiry".into(),
+            ));
+        };
         let mut updated = creds.clone();
         let oauth = updated
             .as_object_mut()
@@ -68,16 +91,15 @@ impl RefreshGate {
             .and_then(|o| o.as_object_mut())
             .ok_or_else(|| CoreError::Provider("missing claudeAiOauth object".into()))?;
 
-        if let Some(at) = token_resp.get("access_token").and_then(|v| v.as_str()) {
-            oauth.insert("accessToken".into(), Value::String(at.to_string()));
-        }
-        if let Some(rt) = token_resp.get("refresh_token").and_then(|v| v.as_str()) {
+        oauth.insert("accessToken".into(), Value::String(access.to_string()));
+        if let Some(rt) = token_resp
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
             oauth.insert("refreshToken".into(), Value::String(rt.to_string()));
         }
-        if let Some(exp_in) = token_resp.get("expires_in").and_then(|v| v.as_i64()) {
-            let expires_ms = (Utc::now().timestamp() + exp_in) * 1000;
-            oauth.insert("expiresAt".into(), Value::Number(expires_ms.into()));
-        }
+        oauth.insert("expiresAt".into(), Value::Number(expiry.into()));
 
         Ok(Some(updated))
     }

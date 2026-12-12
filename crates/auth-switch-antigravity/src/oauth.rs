@@ -328,14 +328,24 @@ async fn token_request(
     defs: &AntigravityProviderDefs,
     form: &[(&str, &str)],
 ) -> Result<TokenResponse> {
-    let response: TokenResponse = http
-        .post(&defs.oauth_token_url)
-        .form(form)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let response = http.post(&defs.oauth_token_url).form(form).send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        let rejected = body.get("error").and_then(|e| {
+            e.as_str()
+                .or_else(|| e.get("type").and_then(|v| v.as_str()))
+        }) == Some("invalid_grant");
+        if status.as_u16() == 401 || (status.as_u16() == 400 && rejected) {
+            return Err(CoreError::OAuthRejected(format!(
+                "Antigravity HTTP {status}"
+            )));
+        }
+        return Err(CoreError::Provider(format!(
+            "Antigravity OAuth request failed with HTTP {status}"
+        )));
+    }
+    let response: TokenResponse = response.json().await?;
     if nonempty(&response.access_token).is_none() {
         return Err(CoreError::Provider(
             "Antigravity OAuth response omitted the access token".into(),
