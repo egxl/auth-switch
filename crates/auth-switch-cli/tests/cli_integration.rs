@@ -1082,9 +1082,27 @@ async fn switching_renews_expired_sessions_and_preserves_active_on_rejection() {
         let token = home.join("agy-token");
         fs::create_dir_all(&claude).unwrap();
         fs::create_dir_all(&config).unwrap();
+        #[cfg(target_os = "macos")]
+        let test_path = {
+            use std::os::unix::fs::PermissionsExt;
+
+            // This fixture writes and inspects the file-backed Claude credentials.
+            let bin = temp.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let security = bin.join("security");
+            fs::write(&security, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(&security, fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            )))
+            .unwrap()
+        };
         fs::write(config.join("providers.toml"), format!("[claude]\noauth_token_url = \"{0}/token\"\n[antigravity]\noauth_token_url = \"{0}/token\"\n", server.uri())).unwrap();
         let run = |args: &[&str]| {
-            Command::new(asw_bin())
+            let mut command = Command::new(asw_bin());
+            #[cfg(target_os = "macos")]
+            command.env("PATH", &test_path);
+            command
                 .args(args)
                 .env("AUTH_SWITCH_HOME", &config)
                 .env("AUTH_SWITCH_FORCE_FILE_VAULT", "1")
