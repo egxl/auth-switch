@@ -1048,6 +1048,20 @@ pub(crate) async fn switch_account(
 ) -> Result<auth_switch_core::provider::SwitchEffect> {
     let _switch_lock = operation_lock(store, format!("switch-{}", target.provider)).await?;
     let _refresh_lock = operation_lock(store, format!("refresh-{}", target.id)).await?;
+    let _run_lock = if target.provider == ProviderId::Claude {
+        Some(
+            SessionManager::new(store.config_dir())
+                .try_lock_account_run(&target.id)?
+                .ok_or_else(|| {
+                    CoreError::Provider(format!(
+                        "a managed Claude session is running for {}; finish it before switching",
+                        target.alias.as_deref().unwrap_or(&target.id)
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
     let active_before = store.load()?.active.get(&target.provider).cloned();
     let mut guarded_opts = opts.clone();
     if target.provider == ProviderId::Claude {

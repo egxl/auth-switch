@@ -1162,6 +1162,25 @@ async fn switching_renews_expired_sessions_and_preserves_active_on_rejection() {
         let before_live = fs::read(&live_path).unwrap();
         let before_registry: Value =
             serde_json::from_slice(&fs::read(config.join("registry.json")).unwrap()).unwrap();
+        if provider == "claude" && !rejected {
+            // Hold the same cross-process lock that `asw run` holds while Claude runs.
+            let managed_run = auth_switch_core::session::SessionManager::new(&config)
+                .lock_account_run(account_id)
+                .unwrap();
+            let blocked = run(&["switch", "-p", provider, "-"]);
+            assert!(
+                !blocked.status.success(),
+                "switch succeeded during a managed run"
+            );
+            assert!(String::from_utf8_lossy(&blocked.stderr).contains("managed Claude session"));
+            assert!(server.received_requests().await.unwrap().is_empty());
+            assert_eq!(fs::read(&live_path).unwrap(), before_live);
+            let after: Value =
+                serde_json::from_slice(&fs::read(config.join("registry.json")).unwrap()).unwrap();
+            assert_eq!(after["active"], before_registry["active"]);
+            assert_eq!(after["previous_active"], before_registry["previous_active"]);
+            drop(managed_run);
+        }
         let out = run(&["switch", "-p", provider, "-"]);
         if rejected {
             assert!(!out.status.success());

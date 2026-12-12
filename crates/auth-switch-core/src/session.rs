@@ -46,16 +46,31 @@ impl SessionManager {
 
     /// Hold this guard for the complete lifetime of a managed run.
     pub fn lock_account_run(&self, account_id: &str) -> Result<std::fs::File> {
+        let lock = self.open_account_run_lock(account_id)?;
+        lock.lock_exclusive()?;
+        Ok(lock)
+    }
+
+    pub fn try_lock_account_run(&self, account_id: &str) -> Result<Option<std::fs::File>> {
+        let lock = self.open_account_run_lock(account_id)?;
+        match lock.try_lock_exclusive() {
+            Ok(()) => Ok(Some(lock)),
+            Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn open_account_run_lock(&self, account_id: &str) -> Result<std::fs::File> {
         let dir = self.session_dir_for(account_id);
         std::fs::create_dir_all(&dir)?;
-        let lock = std::fs::OpenOptions::new()
+        Ok(std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(dir.join(".managed-run.lock"))?;
-        lock.lock_exclusive()?;
-        Ok(lock)
+            .open(dir.join(".managed-run.lock"))?)
     }
 
     /// Find the nearest mapped ancestor directory in `Registry::directory_mappings`.
