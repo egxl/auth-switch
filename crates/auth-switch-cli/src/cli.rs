@@ -2118,17 +2118,27 @@ pub(crate) async fn maybe_auto_backup_with(
     vault: &dyn SecretVault,
     http: &reqwest::Client,
 ) {
-    let Ok(reg) = store.load() else {
-        return;
+    if let Some(Err(err)) = maybe_auto_backup_result(store, vault, http).await {
+        eprintln!("Warning: auto-backup failed: {err}");
+    }
+}
+
+pub(crate) async fn maybe_auto_backup_result(
+    store: &RegistryStore,
+    vault: &dyn SecretVault,
+    http: &reqwest::Client,
+) -> Option<Result<usize>> {
+    let reg = match store.load() {
+        Ok(reg) => reg,
+        Err(err) => return Some(Err(err)),
     };
     if !reg.settings.backup.auto_upload || reg.settings.backup.url.is_none() {
-        return;
+        return None;
     }
-    if !matches!(get_backup_credentials(vault), Ok(Some(_))) {
-        return;
-    }
-    if let Err(err) = upload_configured_backup(store, vault, http).await {
-        eprintln!("Warning: auto-backup failed: {err}");
+    match get_backup_credentials(vault) {
+        Ok(Some(_)) => Some(upload_configured_backup(store, vault, http).await),
+        Ok(None) => None,
+        Err(err) => Some(Err(err)),
     }
 }
 

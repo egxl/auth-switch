@@ -76,5 +76,8 @@ Use a session ID, a unique ID prefix, or a label. An expired access token may
 still be refreshable. Removing a session deletes its saved credential. Switching
 applies the currently selected session to the provider CLI.
 
-In the TUI, press `r` to refresh usage. The footer shows progress while you
-continue navigating.
+In the TUI, press `r` to refresh the selected account or `R` to refresh the
+current tab. The **All** tab refreshes every account. Press Enter to switch
+accounts. The footer shows progress while you continue navigating.
+The account inspector opens by default, and expired tokens carry an
+`EXPIRED` label. Press `i` to toggle the inspector, `/` to filter, or `?` for help.
