@@ -69,12 +69,18 @@ impl UsageStore {
         Ok(true)
     }
 
-    pub fn record(&self, account_id: &str, snapshot: UsageSnapshot, now_unix: i64) -> Result<()> {
-        {
-            let mut inflight = self.inflight.lock().expect("inflight mutex poisoned");
-            inflight.remove(account_id);
-        }
+    /// Release a poll lease when the fetch ends before a snapshot can be recorded.
+    pub fn release_lease(&self, account_id: &str) {
+        self.inflight
+            .lock()
+            .expect("inflight mutex poisoned")
+            .remove(account_id);
+    }
 
+    pub fn record(&self, account_id: &str, snapshot: UsageSnapshot, now_unix: i64) -> Result<()> {
+        // Concurrent refreshes must serialize the cache's read-modify-write.
+        let mut inflight = self.inflight.lock().expect("inflight mutex poisoned");
+        inflight.remove(account_id);
         let mut entries = self.load_all()?;
         let entry = entries.entry(account_id.to_string()).or_default();
 
@@ -101,6 +107,55 @@ impl UsageStore {
 mod tests {
     use super::*;
     use crate::provider::{RefreshOutcome, UsageSource};
+
+    #[test]
+    fn failed_fetch_can_retry_immediately_after_releasing_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let now = 1_700_000_000;
+
+        assert!(store.reserve("acc1", false, now).unwrap());
+        assert!(!store.reserve("acc1", true, now).unwrap());
+        store.release_lease("acc1");
+        assert!(store.reserve("acc1", false, now).unwrap());
+    }
+
+    #[test]
+    fn concurrent_refreshes_keep_every_accounts_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let barrier = std::sync::Barrier::new(8);
+        let now = 1_700_000_000;
+
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let (store, barrier) = (&store, &barrier);
+                scope.spawn(move || {
+                    let id = format!("acc{index}");
+                    assert!(store.reserve(&id, true, now).unwrap());
+                    barrier.wait();
+                    store
+                        .record(
+                            &id,
+                            UsageSnapshot {
+                                updated_at: Some(now),
+                                refresh: RefreshOutcome {
+                                    status: "ok".into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            now,
+                        )
+                        .unwrap();
+                });
+            }
+        });
+
+        let entries = store.load_all().unwrap();
+        assert_eq!(entries.len(), 8);
+        assert!(entries.values().all(|entry| entry.snapshot.updated_at == Some(now)));
+    }
 
     #[test]
     fn lease_deduplication_and_backoff() {
